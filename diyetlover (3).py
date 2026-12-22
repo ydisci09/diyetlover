@@ -2031,7 +2031,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     init_db()
-   port = int(os.environ.get("PORT", 8585))
-srv = HTTPServer(("0.0.0.0", port), Handler)
-print(f"DiyetLover calisiyor: http://0.0.0.0:{port}", flush=True)
-srv.serve_forever()
+    port = int(os.environ.get("PORT", 8585))
+    srv = HTTPServer(("0.0.0.0", port), Handler)
+    print(f"DiyetLover calisiyor: http://0.0.0.0:{port}", flush=True)
+    srv.serve_forever()
