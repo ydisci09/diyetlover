@@ -1761,7 +1761,9 @@ function renderAll(){
   mc.innerText = `${Math.round(tcb)} g`; mc_t.innerText = `Hedef: ${tC} g (Kalan: ${Math.max(0, tC - Math.round(tcb))}g)`;
   mf.innerText = `${Math.round(tf)} g`; mf_t.innerText = `Hedef: ${tF} g (Kalan: ${Math.max(0, tF - Math.round(tf))}g)`;
   ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
-}<!-- Mobil Barkod Okuyucu Modal -->
+
+</script>
+<!-- Mobil Barkod Okuyucu Modal -->
 <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
 <style>
   #barcode-modal {
@@ -1872,7 +1874,7 @@ function renderAll(){
     }
   }
 </script>
-</script></body></html>"""
+</body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
