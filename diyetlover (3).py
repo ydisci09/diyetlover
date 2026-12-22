@@ -2031,8 +2031,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     init_db()
-    srv = HTTPServer(("127.0.0.1", 0), Handler)
-    url = f"http://127.0.0.1:{srv.server_address[1]}"
-    threading.Timer(0.5, lambda: webbrowser.open(url)).start()
-    print(f"DiyetLover calisiyor: {url}")
-    srv.serve_forever()
+   port = int(os.environ.get("PORT", 8585))
+srv = HTTPServer(("0.0.0.0", port), Handler)
+print(f"DiyetLover calisiyor: http://0.0.0.0:{port}", flush=True)
+srv.serve_forever()
