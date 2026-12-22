@@ -1761,7 +1761,117 @@ function renderAll(){
   mc.innerText = `${Math.round(tcb)} g`; mc_t.innerText = `Hedef: ${tC} g (Kalan: ${Math.max(0, tC - Math.round(tcb))}g)`;
   mf.innerText = `${Math.round(tf)} g`; mf_t.innerText = `Hedef: ${tF} g (Kalan: ${Math.max(0, tF - Math.round(tf))}g)`;
   ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
-}
+}<!-- Mobil Barkod Okuyucu Modal -->
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<style>
+  #barcode-modal {
+    display: none; position: fixed; inset: 0; z-index: 99999;
+    background: rgba(0,0,0,0.88); align-items: center; justify-content: center; padding: 16px;
+  }
+  #barcode-box {
+    width: 100%; max-width: 420px; background: #1e293b; color: #fff;
+    border-radius: 16px; padding: 16px; box-shadow: 0 20px 50px rgba(0,0,0,0.5);
+  }
+  #barcode-reader { width: 100%; border-radius: 12px; overflow: hidden; margin: 10px 0; }
+  #barcode-status { font-size: 13px; color: #cbd5e1; margin-top: 8px; text-align: center; }
+  .btn-barcode-fab {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: #10b981; color: #fff; border: none; border-radius: 10px;
+    padding: 9px 14px; font-weight: 600; font-size: 13px; cursor: pointer;
+    margin-bottom: 10px;
+  }
+</style>
+
+<div id="barcode-modal">
+  <div id="barcode-box">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <strong style="font-size:16px;">📷 Barkod Okut</strong>
+      <button type="button" onclick="closeBarcodeScanner()" style="background:#ef4444;color:#fff;border:none;border-radius:8px;padding:6px 12px;cursor:pointer;">Kapat</button>
+    </div>
+    <div id="barcode-reader"></div>
+    <div style="display:flex;gap:8px;margin-top:8px;">
+      <input id="manual-barcode" type="text" placeholder="Veya barkod numarasını yaz..." style="flex:1;padding:8px 10px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#fff;">
+      <button type="button" onclick="lookupBarcode(document.getElementById('manual-barcode').value)" style="background:#3b82f6;color:#fff;border:none;border-radius:8px;padding:8px 12px;cursor:pointer;">Bul</button>
+    </div>
+    <div id="barcode-status">Kamerayı ürünün barkoduna tutun.</div>
+  </div>
+</div>
+
+<script>
+  let html5QrCode = null;
+
+  // Arama kutusunun yanına otomatik "Barkod Okut" butonu ekle
+  document.addEventListener("DOMContentLoaded", () => {
+    const searchInput = document.querySelector('input[placeholder*="ara"], input[placeholder*="Ara"], input[type="search"]');
+    if (searchInput && !document.getElementById("open-barcode-btn")) {
+      const btn = document.createElement("button");
+      btn.id = "open-barcode-btn";
+      btn.type = "button";
+      btn.className = "btn-barcode-fab";
+      btn.innerHTML = "📷 Barkod Okut";
+      btn.onclick = openBarcodeScanner;
+      searchInput.parentNode.insertBefore(btn, searchInput);
+    }
+  });
+
+  function openBarcodeScanner() {
+    document.getElementById("barcode-modal").style.display = "flex";
+    document.getElementById("barcode-status").textContent = "Kamera başlatılıyor...";
+    html5QrCode = new Html5Qrcode("barcode-reader");
+    html5QrCode.start(
+      { facingMode: "environment" },
+      { fps: 10, qrbox: { width: 250, height: 150 } },
+      (decodedText) => {
+        closeBarcodeScanner();
+        lookupBarcode(decodedText);
+      },
+      () => {}
+    ).catch(err => {
+      document.getElementById("barcode-status").textContent = "Kamera açılamadı. Barkodu elle yazabilirsiniz.";
+    });
+  }
+
+  function closeBarcodeScanner() {
+    document.getElementById("barcode-modal").style.display = "none";
+    if (html5QrCode) {
+      html5QrCode.stop().catch(() => {});
+      html5QrCode = null;
+    }
+  }
+
+  async function lookupBarcode(code) {
+    code = (code || "").trim();
+    if (!code) return;
+    document.getElementById("barcode-modal").style.display = "flex";
+    document.getElementById("barcode-status").textContent = code + " aranıyor...";
+    try {
+      const res = await fetch(`https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(code)}.json`);
+      const data = await res.json();
+      if (data.status === 1 && data.product) {
+        const p = data.product;
+        const n = p.nutriments || {};
+        const name = p.product_name_tr || p.product_name || ("Ürün " + code);
+        const cal = Math.round((n["energy-kcal_100g"] || 0) * 10) / 10;
+        const prot = Math.round((n["proteins_100g"] || 0) * 10) / 10;
+        const carb = Math.round((n["carbohydrates_100g"] || 0) * 10) / 10;
+        const fat = Math.round((n["fat_100g"] || 0) * 10) / 10;
+        const sugar = Math.round((n["sugars_100g"] || 0) * 10) / 10;
+        document.getElementById("barcode-status").innerHTML =
+          `<b>${name}</b> (100g)<br>Kalori: ${cal} kcal | P: ${prot}g | K: ${carb}g | Y: ${fat}g | Şeker: ${sugar}g`;
+        // Arama kutusuna ürün adını otomatik yaz
+        const searchInput = document.querySelector('input[placeholder*="ara"], input[placeholder*="Ara"], input[type="search"]');
+        if (searchInput) {
+          searchInput.value = name;
+          searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      } else {
+        document.getElementById("barcode-status").textContent = "Ürün Open Food Facts veritabanında bulunamadı.";
+      }
+    } catch (e) {
+      document.getElementById("barcode-status").textContent = "Bağlantı hatası: Ürün bilgisi alınamadı.";
+    }
+  }
+</script>
 </script></body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
