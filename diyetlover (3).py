@@ -2016,7 +2016,18 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
 
     try {
       html5QrCode = new Html5Qrcode("barcode-reader");
-      const config = { fps: 12, qrbox: { width: 280, height: 160 } };
+      const config = {
+  fps: 15,
+  qrbox: { width: 300, height: 180 },
+  formatsToSupport: [
+    Html5QrcodeSupportedFormats.EAN_13,
+    Html5QrcodeSupportedFormats.EAN_8,
+    Html5QrcodeSupportedFormats.UPC_A,
+    Html5QrcodeSupportedFormats.UPC_E,
+    Html5QrcodeSupportedFormats.CODE_128
+  ],
+  experimentalFeatures: { useBarCodeDetectorIfSupported: true }
+};
       let cameraIdOrConfig = { facingMode: "environment" };
       try {
         const cams = await Html5Qrcode.getCameras();
