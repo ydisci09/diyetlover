@@ -2016,7 +2016,17 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
 
     try {
       html5QrCode = new Html5Qrcode("barcode-reader");
-      const config = {
+    const config = {
+        fps: 20,
+        disableFlip: true,
+        experimentalFeatures: { useBarCodeDetectorIfSupported: true },
+        videoConstraints: {
+          facingMode: "environment",
+          focusMode: "continuous",
+          width: { ideal: 1280 },
+          height: { ideal: 720 }
+        }
+      };
   fps: 15,
   qrbox: { width: 300, height: 180 },
   formatsToSupport: [
