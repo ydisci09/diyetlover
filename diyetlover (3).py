@@ -1764,10 +1764,9 @@ function renderAll(){
 ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
 }
 </script>
-<!-- DiyetLover Süper Eklenti: Büyütülmüş Barkod + Kalıcı Hesap + Yapay Zeka Asistanı -->
+<!-- DiyetLover Süper Eklenti: Garantili Buton + Çerçevesiz Barkod + Kalıcı Hesap + AI Asistan -->
 <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
 <style>
-  /* Barkod Okuyucu */
   #barcode-modal {
     display: none; position: fixed; inset: 0; z-index: 99999;
     background: rgba(0,0,0,0.92); align-items: center; justify-content: center; padding: 10px;
@@ -1778,16 +1777,23 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
     box-shadow: 0 20px 60px rgba(0,0,0,0.6);
   }
   #barcode-reader {
-    width: 100%; min-height: 290px; border-radius: 14px;
+    width: 100%; min-height: 300px; border-radius: 14px;
     overflow: hidden; background: #0f172a; margin: 12px 0;
   }
   #barcode-reader video { width: 100% !important; border-radius: 14px; }
   #barcode-status { font-size: 14px; color: #cbd5e1; margin-top: 10px; line-height: 1.5; }
-  .btn-barcode-fab {
+  #open-barcode-btn {
     display: inline-flex; align-items: center; justify-content: center; gap: 8px;
     width: 100%; background: #10b981; color: #fff; border: none; border-radius: 12px;
     padding: 13px 18px; font-weight: 700; font-size: 16px; cursor: pointer;
     margin-bottom: 12px; box-shadow: 0 4px 14px rgba(16,185,129,0.35);
+  }
+  #open-barcode-fab {
+    position: fixed; left: 16px; bottom: 18px; z-index: 99990;
+    background: #10b981; color: #fff; border: none; border-radius: 999px;
+    padding: 12px 18px; font-weight: 700; font-size: 14px; cursor: pointer;
+    box-shadow: 0 8px 25px rgba(16,185,129,0.45);
+    display: flex; align-items: center; gap: 6px;
   }
   .bc-row { display: flex; gap: 8px; margin-top: 10px; }
   .bc-input {
@@ -1802,8 +1808,6 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
   #bc-manual-form {
     display: none; margin-top: 14px; padding-top: 12px; border-top: 1px solid #334155;
   }
-
-  /* Yapay Zeka Asistanı */
   #dl-ai-fab {
     position: fixed; right: 16px; bottom: 18px; z-index: 99990;
     background: linear-gradient(135deg, #6366f1, #8b5cf6); color: #fff;
@@ -1844,6 +1848,9 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
   }
 </style>
 
+<!-- Sol Altta Garantili Barkod Butonu -->
+<button type="button" id="open-barcode-fab" onclick="openBarcodeScanner()">📷 Barkod Okut</button>
+
 <!-- Barkod Modal -->
 <div id="barcode-modal">
   <div id="barcode-box">
@@ -1862,7 +1869,7 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
       <button type="button" onclick="lookupBarcode(document.getElementById('manual-barcode').value)" class="bc-btn" style="background:#3b82f6;min-width:74px;">Bul</button>
     </div>
 
-    <div id="barcode-status">Kamerayı ürünün barkoduna tutun veya numarayı yazın.</div>
+    <div id="barcode-status">Kamerayı barkoda normal mesafeden (20-30 cm) göster veya numarayı yaz.</div>
 
     <div id="bc-manual-form">
       <div style="font-size:14px;font-weight:700;color:#fbbf24;margin-bottom:8px;">
@@ -1906,103 +1913,97 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
 </div>
 
 <script>
-  /* =========================================================
-     1) KALICI HESAP & OTURUM YEDEĞİ (localStorage)
-     Render sunucusu uyuyup uyansa bile hesap bilgileri korunur
-  ========================================================= */
+  /* 1) KALICI HESAP & OTURUM YEDEĞİ */
   (function setupPersistentAuth() {
-    const AUTH_KEY = "diyetlover_saved_accounts";
-    const LAST_KEY = "diyetlover_last_user";
-
-    function loadSavedAccounts() {
-      try { return JSON.parse(localStorage.getItem(AUTH_KEY) || "{}"); }
-      catch (e) { return {}; }
-    }
-    function saveAccount(user, pass) {
-      if (!user || !pass) return;
-      const all = loadSavedAccounts();
-      all[user] = pass;
-      localStorage.setItem(AUTH_KEY, JSON.stringify(all));
-      localStorage.setItem(LAST_KEY, JSON.stringify({ user, pass }));
-    }
-
-    // Formlardaki kullanıcı adı & şifre gönderimini yakala ve kaydet
-    document.addEventListener("click", (e) => {
-      const btn = e.target.closest("button");
-      if (!btn) return;
-      const txt = (btn.textContent || "").toLowerCase();
-      if (txt.includes("kayıt ol") || txt.includes("giriş yap")) {
-        const inputs = Array.from(document.querySelectorAll("input"));
-        const userInp = inputs.find(i => i.type === "text" && /kullanıcı|ad|user/i.test(i.placeholder || ""));
-        const passInp = inputs.find(i => i.type === "password");
-        if (userInp && passInp && userInp.value.trim() && passInp.value) {
-          saveAccount(userInp.value.trim(), passInp.value);
-        }
+    try {
+      const AUTH_KEY = "diyetlover_saved_accounts";
+      const LAST_KEY = "diyetlover_last_user";
+      function loadSavedAccounts() {
+        try { return JSON.parse(localStorage.getItem(AUTH_KEY) || "{}"); } catch (e) { return {}; }
       }
-    }, true);
-
-    // Sayfa açıldığında kayıtlı kullanıcıyı otomatik doldur
-    document.addEventListener("DOMContentLoaded", () => {
-      try {
-        const last = JSON.parse(localStorage.getItem(LAST_KEY) || "null");
-        if (!last || !last.user) return;
-        const inputs = Array.from(document.querySelectorAll("input"));
-        const userInp = inputs.find(i => i.type === "text" && /kullanıcı|ad|user/i.test(i.placeholder || ""));
-        const passInp = inputs.find(i => i.type === "password");
-        if (userInp && passInp && !userInp.value) {
-          userInp.value = last.user;
-          passInp.value = last.pass;
+      function saveAccount(user, pass) {
+        if (!user || !pass) return;
+        const all = loadSavedAccounts();
+        all[user] = pass;
+        localStorage.setItem(AUTH_KEY, JSON.stringify(all));
+        localStorage.setItem(LAST_KEY, JSON.stringify({ user, pass }));
+      }
+      document.addEventListener("click", function(e) {
+        const btn = e.target.closest("button");
+        if (!btn) return;
+        const txt = (btn.textContent || "").toLowerCase();
+        if (txt.includes("kayıt ol") || txt.includes("giriş yap")) {
+          const inputs = Array.from(document.querySelectorAll("input"));
+          const userInp = inputs.find(i => i.type === "text" && /kullanıcı|ad|user/i.test(i.placeholder || ""));
+          const passInp = inputs.find(i => i.type === "password");
+          if (userInp && passInp && userInp.value.trim() && passInp.value) {
+            saveAccount(userInp.value.trim(), passInp.value);
+          }
         }
-      } catch (e) {}
-    });
+      }, true);
+      window.addEventListener("load", function() {
+        try {
+          const last = JSON.parse(localStorage.getItem(LAST_KEY) || "null");
+          if (!last || !last.user) return;
+          const inputs = Array.from(document.querySelectorAll("input"));
+          const userInp = inputs.find(i => i.type === "text" && /kullanıcı|ad|user/i.test(i.placeholder || ""));
+          const passInp = inputs.find(i => i.type === "password");
+          if (userInp && passInp && !userInp.value) {
+            userInp.value = last.user;
+            passInp.value = last.pass;
+          }
+        } catch (e) {}
+      });
+    } catch (e) {}
   })();
 
-  /* =========================================================
-     2) BÜYÜTÜLMÜŞ MOBİL BARKOD OKUYUCU + 3 KATMANLI VERİTABANI
-  ========================================================= */
-  let html5QrCode = null;
-  let lastScannedCode = "";
-  let isScanning = false;
+  /* 2) ÇERÇEVESİZ MOBİL BARKOD OKUYUCU */
+  var html5QrCode = null;
+  var lastScannedCode = "";
+  var isScanning = false;
 
-  const DEFAULT_LOCAL_BARCODES = {
+  var DEFAULT_LOCAL_BARCODES = {
     "8690526011223": { name: "Eti Burçak Klasik", cal: 451, prot: 7.4, carb: 64.2, fat: 17.5, sugar: 19.0 },
     "8690504065104": { name: "Ülker Çizi Kraker", cal: 462, prot: 8.5, carb: 63.0, fat: 19.0, sugar: 4.5 }
   };
 
   function getLocalBarcodes() {
     try {
-      const saved = JSON.parse(localStorage.getItem("diyetlover_barcodes") || "{}");
-      return { ...DEFAULT_LOCAL_BARCODES, ...saved };
+      var saved = JSON.parse(localStorage.getItem("diyetlover_barcodes") || "{}");
+      return Object.assign({}, DEFAULT_LOCAL_BARCODES, saved);
     } catch (e) {
-      return { ...DEFAULT_LOCAL_BARCODES };
+      return Object.assign({}, DEFAULT_LOCAL_BARCODES);
     }
   }
 
   function setLocalBarcode(code, item) {
     try {
-      const saved = JSON.parse(localStorage.getItem("diyetlover_barcodes") || "{}");
+      var saved = JSON.parse(localStorage.getItem("diyetlover_barcodes") || "{}");
       saved[code] = item;
       localStorage.setItem("diyetlover_barcodes", JSON.stringify(saved));
     } catch (e) {}
   }
 
-  document.addEventListener("DOMContentLoaded", () => {
-    const searchInput = document.querySelector('input[placeholder*="ara"], input[placeholder*="Ara"], input[type="search"]');
-    if (searchInput && !document.getElementById("open-barcode-btn")) {
-      const btn = document.createElement("button");
-      btn.id = "open-barcode-btn";
-      btn.type = "button";
-      btn.className = "btn-barcode-fab";
-      btn.innerHTML = "📷 Barkod Okut (Otomatik Ekle)";
-      btn.onclick = openBarcodeScanner;
-      searchInput.parentNode.insertBefore(btn, searchInput);
-    }
-  });
+  function injectInlineBarcodeBtn() {
+    try {
+      var searchInput = document.querySelector('input[placeholder*="ara"], input[placeholder*="Ara"], input[type="search"]');
+      if (searchInput && !document.getElementById("open-barcode-btn")) {
+        var btn = document.createElement("button");
+        btn.id = "open-barcode-btn";
+        btn.type = "button";
+        btn.innerHTML = "📷 Barkod Okut (Otomatik Ekle)";
+        btn.onclick = openBarcodeScanner;
+        searchInput.parentNode.insertBefore(btn, searchInput);
+      }
+    } catch (e) {}
+  }
+  document.addEventListener("DOMContentLoaded", injectInlineBarcodeBtn);
+  window.addEventListener("load", injectInlineBarcodeBtn);
 
- async function openBarcodeScanner() {
-    const modal = document.getElementById("barcode-modal");
-    const status = document.getElementById("barcode-status");
-    const form = document.getElementById("bc-manual-form");
+  async function openBarcodeScanner() {
+    var modal = document.getElementById("barcode-modal");
+    var status = document.getElementById("barcode-status");
+    var form = document.getElementById("bc-manual-form");
     modal.style.display = "flex";
     form.style.display = "none";
     status.textContent = "Kamera izni isteniyor...";
@@ -2016,7 +2017,7 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
 
     try {
       html5QrCode = new Html5Qrcode("barcode-reader");
-      const config = {
+      var config = {
         fps: 20,
         disableFlip: true,
         experimentalFeatures: { useBarCodeDetectorIfSupported: true },
@@ -2032,72 +2033,14 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
       await html5QrCode.start(
         { facingMode: "environment" },
         config,
-        (decodedText) => {
+        function(decodedText) {
           document.getElementById("manual-barcode").value = decodedText;
           closeBarcodeScanner(true);
           lookupBarcode(decodedText);
         },
-        () => {}
+        function() {}
       );
       status.textContent = "Kamera açık. Barkodu normal mesafeden (20-30 cm) göster.";
-    } catch (err) {
-      isScanning = false;
-      status.innerHTML = "<span style='color:#fbbf24;'>Kamera açılamadı.</span> Tarayıcıdan kamera izni verdiğinden emin ol veya barkodu elle yazıp <b>Bul</b>'a bas.";
-    }
-  }
-
-    await stopScannerOnly();
-
-    if (typeof Html5Qrcode === "undefined") {
-      status.textContent = "Barkod kütüphanesi yüklenemedi. İnternet bağlantını kontrol et.";
-      return;
-    }
-
-    try {
-      html5QrCode = new Html5Qrcode("barcode-reader");
-    const config = {
-        fps: 20,
-        disableFlip: true,
-        experimentalFeatures: { useBarCodeDetectorIfSupported: true },
-        videoConstraints: {
-          facingMode: "environment",
-          focusMode: "continuous",
-          width: { ideal: 1280 },
-          height: { ideal: 720 }
-        }
-      };
-  fps: 15,
-  qrbox: { width: 300, height: 180 },
-  formatsToSupport: [
-    Html5QrcodeSupportedFormats.EAN_13,
-    Html5QrcodeSupportedFormats.EAN_8,
-    Html5QrcodeSupportedFormats.UPC_A,
-    Html5QrcodeSupportedFormats.UPC_E,
-    Html5QrcodeSupportedFormats.CODE_128
-  ],
-  experimentalFeatures: { useBarCodeDetectorIfSupported: true }
-};
-      let cameraIdOrConfig = { facingMode: "environment" };
-      try {
-        const cams = await Html5Qrcode.getCameras();
-        if (cams && cams.length) {
-          const backCam = cams.find(c => /back|rear|environment|arka/i.test(c.label));
-          cameraIdOrConfig = backCam ? backCam.id : cams[cams.length - 1].id;
-        }
-      } catch (e) {}
-
-      isScanning = true;
-      await html5QrCode.start(
-        cameraIdOrConfig,
-        config,
-        (decodedText) => {
-          document.getElementById("manual-barcode").value = decodedText;
-          closeBarcodeScanner(true);
-          lookupBarcode(decodedText);
-        },
-        () => {}
-      );
-      status.textContent = "Kamera açık. Barkodu çerçeve içine hizala.";
     } catch (err) {
       isScanning = false;
       status.innerHTML = "<span style='color:#fbbf24;'>Kamera açılamadı.</span> Tarayıcıdan kamera izni verdiğinden emin ol veya barkodu elle yazıp <b>Bul</b>'a bas.";
@@ -2113,45 +2056,53 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
     isScanning = false;
   }
 
-  function closeBarcodeScanner(keepModal = false) {
+  function closeBarcodeScanner(keepModal) {
     if (!keepModal) document.getElementById("barcode-modal").style.display = "none";
     stopScannerOnly();
   }
 
   function autoAddFoodToMeal(p) {
-    const searchInput = document.querySelector('input[placeholder*="ara"], input[placeholder*="Ara"], input[type="search"]');
-    if (searchInput) {
-      searchInput.value = p.name;
-      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
-    }
-    setTimeout(() => {
-      const selects = Array.from(document.querySelectorAll("select"));
-      const foodSelect = selects.find(s => Array.from(s.options).some(o => o.text.toLowerCase().includes(p.name.toLowerCase())));
-      if (foodSelect) {
-        const match = Array.from(foodSelect.options).find(o => o.text.toLowerCase().includes(p.name.toLowerCase()));
-        if (match) {
-          foodSelect.value = match.value;
-          foodSelect.dispatchEvent(new Event("change", { bubbles: true }));
-        }
+    try {
+      var searchInput = document.querySelector('input[placeholder*="ara"], input[placeholder*="Ara"], input[type="search"]');
+      if (searchInput) {
+        searchInput.value = p.name;
+        searchInput.dispatchEvent(new Event("input", { bubbles: true }));
       }
-      const addBtn = Array.from(document.querySelectorAll("button")).find(b =>
-        /besini listeye ekle|listeye ekle/i.test(b.textContent || "")
-      );
-      if (addBtn) addBtn.click();
-    }, 250);
+      setTimeout(function() {
+        var selects = Array.from(document.querySelectorAll("select"));
+        var foodSelect = selects.find(function(s) {
+          return Array.from(s.options).some(function(o) {
+            return o.text.toLowerCase().includes(p.name.toLowerCase());
+          });
+        });
+        if (foodSelect) {
+          var match = Array.from(foodSelect.options).find(function(o) {
+            return o.text.toLowerCase().includes(p.name.toLowerCase());
+          });
+          if (match) {
+            foodSelect.value = match.value;
+            foodSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+        }
+        var addBtn = Array.from(document.querySelectorAll("button")).find(function(b) {
+          return /besini listeye ekle|listeye ekle/i.test(b.textContent || "");
+        });
+        if (addBtn) addBtn.click();
+      }, 250);
+    } catch (e) {}
   }
 
   function showProductResult(code, p, sourceLabel) {
-    const status = document.getElementById("barcode-status");
+    var status = document.getElementById("barcode-status");
     document.getElementById("bc-manual-form").style.display = "none";
     status.innerHTML =
-      `<div style="background:#0f172a;padding:12px;border-radius:10px;border:1px solid #10b981;">
-        <strong style="color:#34d399;font-size:15px;">✅ ${p.name}</strong> <span style="font-size:11px;color:#94a3b8;">(${sourceLabel})</span><br>
-        <b>100g:</b> ${p.cal} kcal | P: ${p.prot}g | K: ${p.carb}g | Y: ${p.fat}g | Şeker: ${p.sugar}g<br>
-        <span style="color:#38bdf8;font-size:12px;">Yediğim besinlere eklendi...</span>
-      </div>`;
+      '<div style="background:#0f172a;padding:12px;border-radius:10px;border:1px solid #10b981;">' +
+        '<strong style="color:#34d399;font-size:15px;">✅ ' + p.name + '</strong> <span style="font-size:11px;color:#94a3b8;">(' + sourceLabel + ')</span><br>' +
+        '<b>100g:</b> ' + p.cal + ' kcal | P: ' + p.prot + 'g | K: ' + p.carb + 'g | Y: ' + p.fat + 'g | Şeker: ' + p.sugar + 'g<br>' +
+        '<span style="color:#38bdf8;font-size:12px;">Yediğim besinlere eklendi...</span>' +
+      '</div>';
     autoAddFoodToMeal(p);
-    setTimeout(() => closeBarcodeScanner(false), 1400);
+    setTimeout(function() { closeBarcodeScanner(false); }, 1400);
   }
 
   async function lookupBarcode(code) {
@@ -2159,32 +2110,32 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
     if (!code) return;
     lastScannedCode = code;
 
-    const modal = document.getElementById("barcode-modal");
-    const status = document.getElementById("barcode-status");
-    const form = document.getElementById("bc-manual-form");
+    var modal = document.getElementById("barcode-modal");
+    var status = document.getElementById("barcode-status");
+    var form = document.getElementById("bc-manual-form");
     modal.style.display = "flex";
     form.style.display = "none";
 
-    const localDb = getLocalBarcodes();
+    var localDb = getLocalBarcodes();
     if (localDb[code]) {
       showProductResult(code, localDb[code], "Yerel Veritabanı");
       return;
     }
 
     status.textContent = code + " aranıyor...";
-    const urls = [
-      `https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(code)}.json`,
-      `https://tr.openfoodfacts.org/api/v0/product/${encodeURIComponent(code)}.json`
+    var urls = [
+      "https://world.openfoodfacts.org/api/v2/product/" + encodeURIComponent(code) + ".json",
+      "https://tr.openfoodfacts.org/api/v0/product/" + encodeURIComponent(code) + ".json"
     ];
 
-    for (const url of urls) {
+    for (var i = 0; i < urls.length; i++) {
       try {
-        const res = await fetch(url);
-        const data = await res.json();
+        var res = await fetch(urls[i]);
+        var data = await res.json();
         if (data.status === 1 && data.product) {
-          const pr = data.product;
-          const n = pr.nutriments || {};
-          const item = {
+          var pr = data.product;
+          var n = pr.nutriments || {};
+          var item = {
             name: pr.product_name_tr || pr.product_name || ("Ürün " + code),
             cal: Math.round((n["energy-kcal_100g"] || n["energy-kcal"] || 0) * 10) / 10,
             prot: Math.round((n["proteins_100g"] || 0) * 10) / 10,
@@ -2199,19 +2150,19 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
       } catch (e) {}
     }
 
-    status.innerHTML = `<span style="color:#fbbf24;"><b>${code}</b> veritabanında bulunamadı.</span> Aşağıdan bir kez kaydedersen artık hep otomatik gelir.`;
+    status.innerHTML = '<span style="color:#fbbf24;"><b>' + code + '</b> veritabanında bulunamadı.</span> Aşağıdan bir kez kaydedersen artık hep otomatik gelir.';
     form.style.display = "block";
   }
 
   function saveLocalBarcode() {
-    const code = (document.getElementById("manual-barcode").value || lastScannedCode || "").trim();
-    const name = document.getElementById("bc-name").value.trim();
+    var code = (document.getElementById("manual-barcode").value || lastScannedCode || "").trim();
+    var name = document.getElementById("bc-name").value.trim();
     if (!code || !name) {
       alert("Barkod numarası ve ürün adı gerekli.");
       return;
     }
-    const item = {
-      name,
+    var item = {
+      name: name,
       cal: parseFloat(document.getElementById("bc-cal").value) || 0,
       prot: parseFloat(document.getElementById("bc-prot").value) || 0,
       carb: parseFloat(document.getElementById("bc-carb").value) || 0,
@@ -2222,12 +2173,10 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
     showProductResult(code, item, "Yerel Veritabanına Kaydedildi");
   }
 
-  /* =========================================================
-     3) YAPAY ZEKA BESLENME ASİSTANI & AKILLI UYARILAR
-  ========================================================= */
+  /* 3) YAPAY ZEKA ASİSTANI */
   function readPageNumber(regex) {
-    const txt = document.body.innerText || "";
-    const m = txt.match(regex);
+    var txt = document.body.innerText || "";
+    var m = txt.match(regex);
     return m ? parseFloat(m[1].replace(",", ".")) : null;
   }
 
@@ -2241,25 +2190,25 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
   }
 
   function buildAiAnalysis() {
-    const s = getLiveStats();
-    const alerts = [];
+    var s = getLiveStats();
+    var alerts = [];
     if (s.leftCal !== null && s.leftCal < 0) {
-      alerts.push(`⚠️ Günlük kalori hedefini ${Math.abs(Math.round(s.leftCal))} kcal aştın. Yarın dengelemek için 30 dk yürüyüş yapıp akşamı hafif tutabilirsin.`);
+      alerts.push("⚠️ Günlük kalori hedefini " + Math.abs(Math.round(s.leftCal)) + " kcal aştın. Yarın dengelemek için 30 dk yürüyüş yapıp akşamı hafif tutabilirsin.");
     } else if (s.leftCal !== null) {
-      alerts.push(`✅ Günlük hedefine göre ${Math.round(s.leftCal)} kcal hakkın kaldı.`);
+      alerts.push("✅ Günlük hedefine göre " + Math.round(s.leftCal) + " kcal hakkın kaldı.");
     }
     if (s.waterMl !== null && s.waterMl < 1200) {
-      alerts.push(`💧 Su tüketimin şu an ${s.waterMl} ml. En az 2–3 bardak daha su içmen önerilir.`);
+      alerts.push("💧 Su tüketimin şu an " + s.waterMl + " ml. En az 2–3 bardak daha su içmen önerilir.");
     }
     return alerts.length ? alerts.join(" ") : "Şu an günlük verilerin dengeli görünüyor. Düzenli su içmeye ve protein almaya devam et.";
   }
 
   function toggleAiChat() {
-    const m = document.getElementById("dl-ai-modal");
-    const opening = m.style.display !== "flex";
+    var m = document.getElementById("dl-ai-modal");
+    var opening = m.style.display !== "flex";
     m.style.display = opening ? "flex" : "none";
     if (opening) {
-      const msgs = document.getElementById("dl-ai-msgs");
+      var msgs = document.getElementById("dl-ai-msgs");
       if (!msgs.dataset.analyzed) {
         appendAiMsg(buildAiAnalysis(), "bot", true);
         msgs.dataset.analyzed = "1";
@@ -2267,9 +2216,9 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
     }
   }
 
-  function appendAiMsg(text, who, isAlert = false) {
-    const msgs = document.getElementById("dl-ai-msgs");
-    const div = document.createElement("div");
+  function appendAiMsg(text, who, isAlert) {
+    var msgs = document.getElementById("dl-ai-msgs");
+    var div = document.createElement("div");
     div.className = "ai-msg " + (who === "user" ? "ai-user" : (isAlert ? "ai-bot ai-alert" : "ai-bot"));
     div.textContent = text;
     msgs.appendChild(div);
@@ -2277,8 +2226,8 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
   }
 
   function generateAiReply(q) {
-    const t = q.toLowerCase();
-    const s = getLiveStats();
+    var t = q.toLowerCase();
+    var s = getLiveStats();
     if (t.includes("durum") || t.includes("analiz") || t.includes("kaldı") || t.includes("kalori")) {
       return buildAiAnalysis();
     }
@@ -2296,7 +2245,7 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
     }
     if (t.includes("su")) {
       return s.waterMl !== null
-        ? `Bugün ${s.waterMl} ml su içtin. Her öğünden önce 1 bardak su eklemek hedefe ulaşmanı kolaylaştırır.`
+        ? "Bugün " + s.waterMl + " ml su içtin. Her öğünden önce 1 bardak su eklemek hedefe ulaşmanı kolaylaştırır."
         : "Günde ortalama 2.5–3 litre su içmek metabolizmanı ve tokluk hissini destekler.";
     }
     return buildAiAnalysis() + " Daha spesifik olarak 'akşam ne yiyeyim', 'tatlı krizi' veya 'kaçamak telafisi' yazabilirsin.";
@@ -2304,16 +2253,16 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
 
   function askAiQuick(text) {
     appendAiMsg(text, "user");
-    setTimeout(() => appendAiMsg(generateAiReply(text), "bot"), 250);
+    setTimeout(function() { appendAiMsg(generateAiReply(text), "bot"); }, 250);
   }
 
   function sendAiMsg() {
-    const inp = document.getElementById("dl-ai-input");
-    const text = (inp.value || "").trim();
+    var inp = document.getElementById("dl-ai-input");
+    var text = (inp.value || "").trim();
     if (!text) return;
     inp.value = "";
     appendAiMsg(text, "user");
-    setTimeout(() => appendAiMsg(generateAiReply(text), "bot"), 250);
+    setTimeout(function() { appendAiMsg(generateAiReply(text), "bot"); }, 250);
   }
 </script>
 </body></html>"""
