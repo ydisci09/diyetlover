@@ -1999,13 +1999,52 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
     }
   });
 
-  async function openBarcodeScanner() {
+ async function openBarcodeScanner() {
     const modal = document.getElementById("barcode-modal");
     const status = document.getElementById("barcode-status");
     const form = document.getElementById("bc-manual-form");
     modal.style.display = "flex";
     form.style.display = "none";
     status.textContent = "Kamera izni isteniyor...";
+
+    await stopScannerOnly();
+
+    if (typeof Html5Qrcode === "undefined") {
+      status.textContent = "Barkod kütüphanesi yüklenemedi. İnternet bağlantını kontrol et.";
+      return;
+    }
+
+    try {
+      html5QrCode = new Html5Qrcode("barcode-reader");
+      const config = {
+        fps: 20,
+        disableFlip: true,
+        experimentalFeatures: { useBarCodeDetectorIfSupported: true },
+        videoConstraints: {
+          facingMode: "environment",
+          focusMode: "continuous",
+          width: { ideal: 1280 },
+          height: { ideal: 720 }
+        }
+      };
+
+      isScanning = true;
+      await html5QrCode.start(
+        { facingMode: "environment" },
+        config,
+        (decodedText) => {
+          document.getElementById("manual-barcode").value = decodedText;
+          closeBarcodeScanner(true);
+          lookupBarcode(decodedText);
+        },
+        () => {}
+      );
+      status.textContent = "Kamera açık. Barkodu normal mesafeden (20-30 cm) göster.";
+    } catch (err) {
+      isScanning = false;
+      status.innerHTML = "<span style='color:#fbbf24;'>Kamera açılamadı.</span> Tarayıcıdan kamera izni verdiğinden emin ol veya barkodu elle yazıp <b>Bul</b>'a bas.";
+    }
+  }
 
     await stopScannerOnly();
 
