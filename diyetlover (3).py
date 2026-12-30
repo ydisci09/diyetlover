@@ -1764,60 +1764,108 @@ function renderAll(){
 ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
 }
 </script>
-<!-- Mobil Barkod Okuyucu + Yerel Veritabanı -->
+<!-- DiyetLover Süper Eklenti: Büyütülmüş Barkod + Kalıcı Hesap + Yapay Zeka Asistanı -->
 <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
 <style>
+  /* Barkod Okuyucu */
   #barcode-modal {
     display: none; position: fixed; inset: 0; z-index: 99999;
-    background: rgba(0,0,0,0.88); align-items: center; justify-content: center; padding: 14px;
+    background: rgba(0,0,0,0.92); align-items: center; justify-content: center; padding: 10px;
   }
   #barcode-box {
-    width: 100%; max-width: 440px; max-height: 92vh; overflow-y: auto;
-    background: #1e293b; color: #fff; border-radius: 16px; padding: 16px;
-    box-shadow: 0 20px 50px rgba(0,0,0,0.5);
+    width: 100%; max-width: 520px; max-height: 95vh; overflow-y: auto;
+    background: #1e293b; color: #fff; border-radius: 20px; padding: 18px;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.6);
   }
-  #barcode-reader { width: 100%; border-radius: 12px; overflow: hidden; margin: 10px 0; }
-  #barcode-status { font-size: 13px; color: #cbd5e1; margin-top: 8px; line-height: 1.5; }
+  #barcode-reader {
+    width: 100%; min-height: 290px; border-radius: 14px;
+    overflow: hidden; background: #0f172a; margin: 12px 0;
+  }
+  #barcode-reader video { width: 100% !important; border-radius: 14px; }
+  #barcode-status { font-size: 14px; color: #cbd5e1; margin-top: 10px; line-height: 1.5; }
   .btn-barcode-fab {
-    display: inline-flex; align-items: center; gap: 6px;
-    background: #10b981; color: #fff; border: none; border-radius: 10px;
-    padding: 9px 14px; font-weight: 600; font-size: 13px; cursor: pointer;
-    margin-bottom: 10px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    width: 100%; background: #10b981; color: #fff; border: none; border-radius: 12px;
+    padding: 13px 18px; font-weight: 700; font-size: 16px; cursor: pointer;
+    margin-bottom: 12px; box-shadow: 0 4px 14px rgba(16,185,129,0.35);
   }
-  .bc-row { display: flex; gap: 8px; margin-top: 8px; }
+  .bc-row { display: flex; gap: 8px; margin-top: 10px; }
   .bc-input {
-    width: 100%; padding: 9px 10px; border-radius: 8px;
-    border: 1px solid #475569; background: #0f172a; color: #fff; font-size: 14px;
+    width: 100%; padding: 11px 12px; border-radius: 10px;
+    border: 1px solid #475569; background: #0f172a; color: #fff; font-size: 15px;
   }
   .bc-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 8px; }
   .bc-btn {
-    border: none; border-radius: 8px; padding: 9px 12px;
-    font-weight: 600; font-size: 13px; cursor: pointer; color: #fff;
+    border: none; border-radius: 10px; padding: 11px 14px;
+    font-weight: 700; font-size: 14px; cursor: pointer; color: #fff;
   }
   #bc-manual-form {
-    display: none; margin-top: 12px; padding-top: 12px; border-top: 1px solid #334155;
+    display: none; margin-top: 14px; padding-top: 12px; border-top: 1px solid #334155;
+  }
+
+  /* Yapay Zeka Asistanı */
+  #dl-ai-fab {
+    position: fixed; right: 16px; bottom: 18px; z-index: 99990;
+    background: linear-gradient(135deg, #6366f1, #8b5cf6); color: #fff;
+    border: none; border-radius: 999px; padding: 12px 18px;
+    font-weight: 700; font-size: 14px; cursor: pointer;
+    box-shadow: 0 8px 25px rgba(99,102,241,0.45);
+    display: flex; align-items: center; gap: 6px;
+  }
+  #dl-ai-modal {
+    display: none; position: fixed; right: 14px; bottom: 76px; z-index: 99995;
+    width: calc(100% - 28px); max-width: 390px; max-height: 75vh;
+    background: #1e293b; color: #f8fafc; border-radius: 18px;
+    border: 1px solid #334155; box-shadow: 0 20px 50px rgba(0,0,0,0.55);
+    flex-direction: column; overflow: hidden;
+  }
+  #dl-ai-header {
+    padding: 12px 14px; background: #0f172a; display: flex;
+    justify-content: space-between; align-items: center; border-bottom: 1px solid #334155;
+  }
+  #dl-ai-msgs {
+    flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px;
+    max-height: 44vh; font-size: 13px; line-height: 1.45;
+  }
+  .ai-msg { padding: 9px 11px; border-radius: 12px; max-width: 90%; }
+  .ai-bot { background: #334155; color: #f1f5f9; align-self: flex-start; }
+  .ai-user { background: #6366f1; color: #fff; align-self: flex-end; }
+  .ai-alert { background: rgba(245,158,11,0.18); border: 1px solid #f59e0b; color: #fde68a; }
+  #dl-ai-quick {
+    display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px;
+    background: #0f172a; border-top: 1px solid #334155;
+  }
+  .ai-chip {
+    background: #1e293b; color: #cbd5e1; border: 1px solid #475569;
+    border-radius: 999px; padding: 5px 10px; font-size: 11px; cursor: pointer;
+  }
+  #dl-ai-input-row {
+    display: flex; gap: 6px; padding: 10px; background: #0f172a; border-top: 1px solid #334155;
   }
 </style>
 
+<!-- Barkod Modal -->
 <div id="barcode-modal">
   <div id="barcode-box">
-    <div style="display:flex;justify-content:space-between;align-items:center;">
-      <strong style="font-size:16px;">📷 Barkod Okut</strong>
-      <button type="button" onclick="closeBarcodeScanner()" class="bc-btn" style="background:#ef4444;">Kapat</button>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+      <strong style="font-size:18px;">📷 Barkod Okut</strong>
+      <div style="display:flex;gap:8px;">
+        <button type="button" onclick="openBarcodeScanner()" class="bc-btn" style="background:#3b82f6;">Yeniden Dene</button>
+        <button type="button" onclick="closeBarcodeScanner()" class="bc-btn" style="background:#ef4444;">Kapat</button>
+      </div>
     </div>
 
     <div id="barcode-reader"></div>
 
     <div class="bc-row">
       <input id="manual-barcode" class="bc-input" type="text" inputmode="numeric" placeholder="Barkod numarasını yaz...">
-      <button type="button" onclick="lookupBarcode(document.getElementById('manual-barcode').value)" class="bc-btn" style="background:#3b82f6;">Bul</button>
+      <button type="button" onclick="lookupBarcode(document.getElementById('manual-barcode').value)" class="bc-btn" style="background:#3b82f6;min-width:74px;">Bul</button>
     </div>
 
     <div id="barcode-status">Kamerayı ürünün barkoduna tutun veya numarayı yazın.</div>
 
-    <!-- Veritabanında yoksa ürün ekleme formu -->
     <div id="bc-manual-form">
-      <div style="font-size:13px;font-weight:600;color:#fbbf24;margin-bottom:6px;">
+      <div style="font-size:14px;font-weight:700;color:#fbbf24;margin-bottom:8px;">
         ➕ Bu barkodu kendi veritabanına kaydet:
       </div>
       <input id="bc-name" class="bc-input" type="text" placeholder="Ürün adı (örn: Pirinç Unu)">
@@ -1829,17 +1877,93 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
       </div>
       <input id="bc-sugar" class="bc-input" type="number" step="0.1" placeholder="Şeker g (100g)" style="margin-top:8px;">
       <button type="button" onclick="saveLocalBarcode()" class="bc-btn" style="background:#10b981;width:100%;margin-top:10px;">
-        💾 Veritabanına Kaydet ve Kullan
+        💾 Kaydet ve Yediğim Besinlere Ekle
       </button>
     </div>
   </div>
 </div>
 
+<!-- Yapay Zeka Buton & Sohbet Kutusu -->
+<button type="button" id="dl-ai-fab" onclick="toggleAiChat()">🤖 AI Asistan</button>
+<div id="dl-ai-modal">
+  <div id="dl-ai-header">
+    <strong>🤖 DiyetLover AI Asistan</strong>
+    <button type="button" onclick="toggleAiChat()" style="background:#ef4444;color:#fff;border:none;border-radius:8px;padding:4px 10px;cursor:pointer;font-size:12px;">Kapat</button>
+  </div>
+  <div id="dl-ai-msgs">
+    <div class="ai-msg ai-bot">Merhaba! Ben DiyetLover AI. Bugünkü kalori, şeker, protein veya su durumuna bakıp anında öneri verebilirim. Aşağıdan soru sorabilirsin.</div>
+  </div>
+  <div id="dl-ai-quick">
+    <button type="button" class="ai-chip" onclick="askAiQuick('Bugünkü durumum nasıl?')">📊 Durum analizi</button>
+    <button type="button" class="ai-chip" onclick="askAiQuick('Akşam ne yiyebilirim?')">🍽️ Akşam önerisi</button>
+    <button type="button" class="ai-chip" onclick="askAiQuick('Tatlı krizi geldi')">🍫 Tatlı krizi</button>
+    <button type="button" class="ai-chip" onclick="askAiQuick('Çok kaçırdım ne yapayım?')">⚠️ Kaçamak telafisi</button>
+  </div>
+  <div id="dl-ai-input-row">
+    <input id="dl-ai-input" class="bc-input" type="text" placeholder="Bir şey sor..." onkeydown="if(event.key==='Enter')sendAiMsg()">
+    <button type="button" onclick="sendAiMsg()" class="bc-btn" style="background:#6366f1;">Gönder</button>
+  </div>
+</div>
+
 <script>
+  /* =========================================================
+     1) KALICI HESAP & OTURUM YEDEĞİ (localStorage)
+     Render sunucusu uyuyup uyansa bile hesap bilgileri korunur
+  ========================================================= */
+  (function setupPersistentAuth() {
+    const AUTH_KEY = "diyetlover_saved_accounts";
+    const LAST_KEY = "diyetlover_last_user";
+
+    function loadSavedAccounts() {
+      try { return JSON.parse(localStorage.getItem(AUTH_KEY) || "{}"); }
+      catch (e) { return {}; }
+    }
+    function saveAccount(user, pass) {
+      if (!user || !pass) return;
+      const all = loadSavedAccounts();
+      all[user] = pass;
+      localStorage.setItem(AUTH_KEY, JSON.stringify(all));
+      localStorage.setItem(LAST_KEY, JSON.stringify({ user, pass }));
+    }
+
+    // Formlardaki kullanıcı adı & şifre gönderimini yakala ve kaydet
+    document.addEventListener("click", (e) => {
+      const btn = e.target.closest("button");
+      if (!btn) return;
+      const txt = (btn.textContent || "").toLowerCase();
+      if (txt.includes("kayıt ol") || txt.includes("giriş yap")) {
+        const inputs = Array.from(document.querySelectorAll("input"));
+        const userInp = inputs.find(i => i.type === "text" && /kullanıcı|ad|user/i.test(i.placeholder || ""));
+        const passInp = inputs.find(i => i.type === "password");
+        if (userInp && passInp && userInp.value.trim() && passInp.value) {
+          saveAccount(userInp.value.trim(), passInp.value);
+        }
+      }
+    }, true);
+
+    // Sayfa açıldığında kayıtlı kullanıcıyı otomatik doldur
+    document.addEventListener("DOMContentLoaded", () => {
+      try {
+        const last = JSON.parse(localStorage.getItem(LAST_KEY) || "null");
+        if (!last || !last.user) return;
+        const inputs = Array.from(document.querySelectorAll("input"));
+        const userInp = inputs.find(i => i.type === "text" && /kullanıcı|ad|user/i.test(i.placeholder || ""));
+        const passInp = inputs.find(i => i.type === "password");
+        if (userInp && passInp && !userInp.value) {
+          userInp.value = last.user;
+          passInp.value = last.pass;
+        }
+      } catch (e) {}
+    });
+  })();
+
+  /* =========================================================
+     2) BÜYÜTÜLMÜŞ MOBİL BARKOD OKUYUCU + 3 KATMANLI VERİTABANI
+  ========================================================= */
   let html5QrCode = null;
   let lastScannedCode = "";
+  let isScanning = false;
 
-  // Hazır yerel başlangıç veritabanı + tarayıcıda kaydedilen ürünler
   const DEFAULT_LOCAL_BARCODES = {
     "8690526011223": { name: "Eti Burçak Klasik", cal: 451, prot: 7.4, carb: 64.2, fat: 17.5, sugar: 19.0 },
     "8690504065104": { name: "Ülker Çizi Kraker", cal: 462, prot: 8.5, carb: 63.0, fat: 19.0, sugar: 4.5 }
@@ -1869,53 +1993,105 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
       btn.id = "open-barcode-btn";
       btn.type = "button";
       btn.className = "btn-barcode-fab";
-      btn.innerHTML = "📷 Barkod Okut";
+      btn.innerHTML = "📷 Barkod Okut (Otomatik Ekle)";
       btn.onclick = openBarcodeScanner;
       searchInput.parentNode.insertBefore(btn, searchInput);
     }
   });
 
-  function openBarcodeScanner() {
-    document.getElementById("barcode-modal").style.display = "flex";
-    document.getElementById("bc-manual-form").style.display = "none";
-    document.getElementById("barcode-status").textContent = "Kamera başlatılıyor...";
-    html5QrCode = new Html5Qrcode("barcode-reader");
-    html5QrCode.start(
-      { facingMode: "environment" },
-      { fps: 10, qrbox: { width: 250, height: 140 } },
-      (decodedText) => {
-        document.getElementById("manual-barcode").value = decodedText;
-        closeBarcodeScanner(true);
-        lookupBarcode(decodedText);
-      },
-      () => {}
-    ).catch(() => {
-      document.getElementById("barcode-status").textContent = "Kamera açılamadı. Barkodu elle yazıp 'Bul'a bas.";
-    });
+  async function openBarcodeScanner() {
+    const modal = document.getElementById("barcode-modal");
+    const status = document.getElementById("barcode-status");
+    const form = document.getElementById("bc-manual-form");
+    modal.style.display = "flex";
+    form.style.display = "none";
+    status.textContent = "Kamera izni isteniyor...";
+
+    await stopScannerOnly();
+
+    if (typeof Html5Qrcode === "undefined") {
+      status.textContent = "Barkod kütüphanesi yüklenemedi. İnternet bağlantını kontrol et.";
+      return;
+    }
+
+    try {
+      html5QrCode = new Html5Qrcode("barcode-reader");
+      const config = { fps: 12, qrbox: { width: 280, height: 160 } };
+      let cameraIdOrConfig = { facingMode: "environment" };
+      try {
+        const cams = await Html5Qrcode.getCameras();
+        if (cams && cams.length) {
+          const backCam = cams.find(c => /back|rear|environment|arka/i.test(c.label));
+          cameraIdOrConfig = backCam ? backCam.id : cams[cams.length - 1].id;
+        }
+      } catch (e) {}
+
+      isScanning = true;
+      await html5QrCode.start(
+        cameraIdOrConfig,
+        config,
+        (decodedText) => {
+          document.getElementById("manual-barcode").value = decodedText;
+          closeBarcodeScanner(true);
+          lookupBarcode(decodedText);
+        },
+        () => {}
+      );
+      status.textContent = "Kamera açık. Barkodu çerçeve içine hizala.";
+    } catch (err) {
+      isScanning = false;
+      status.innerHTML = "<span style='color:#fbbf24;'>Kamera açılamadı.</span> Tarayıcıdan kamera izni verdiğinden emin ol veya barkodu elle yazıp <b>Bul</b>'a bas.";
+    }
+  }
+
+  async function stopScannerOnly() {
+    if (html5QrCode && isScanning) {
+      try { await html5QrCode.stop(); } catch (e) {}
+      try { html5QrCode.clear(); } catch (e) {}
+    }
+    html5QrCode = null;
+    isScanning = false;
   }
 
   function closeBarcodeScanner(keepModal = false) {
     if (!keepModal) document.getElementById("barcode-modal").style.display = "none";
-    if (html5QrCode) {
-      html5QrCode.stop().catch(() => {});
-      html5QrCode = null;
+    stopScannerOnly();
+  }
+
+  function autoAddFoodToMeal(p) {
+    const searchInput = document.querySelector('input[placeholder*="ara"], input[placeholder*="Ara"], input[type="search"]');
+    if (searchInput) {
+      searchInput.value = p.name;
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
     }
+    setTimeout(() => {
+      const selects = Array.from(document.querySelectorAll("select"));
+      const foodSelect = selects.find(s => Array.from(s.options).some(o => o.text.toLowerCase().includes(p.name.toLowerCase())));
+      if (foodSelect) {
+        const match = Array.from(foodSelect.options).find(o => o.text.toLowerCase().includes(p.name.toLowerCase()));
+        if (match) {
+          foodSelect.value = match.value;
+          foodSelect.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      }
+      const addBtn = Array.from(document.querySelectorAll("button")).find(b =>
+        /besini listeye ekle|listeye ekle/i.test(b.textContent || "")
+      );
+      if (addBtn) addBtn.click();
+    }, 250);
   }
 
   function showProductResult(code, p, sourceLabel) {
     const status = document.getElementById("barcode-status");
     document.getElementById("bc-manual-form").style.display = "none";
     status.innerHTML =
-      `<div style="background:#0f172a;padding:10px;border-radius:10px;border:1px solid #10b981;">
-        <strong style="color:#34d399;">${p.name}</strong> <span style="font-size:11px;color:#94a3b8;">(${sourceLabel})</span><br>
-        <b>100g:</b> ${p.cal} kcal | P: ${p.prot}g | K: ${p.carb}g | Y: ${p.fat}g | Şeker: ${p.sugar}g
+      `<div style="background:#0f172a;padding:12px;border-radius:10px;border:1px solid #10b981;">
+        <strong style="color:#34d399;font-size:15px;">✅ ${p.name}</strong> <span style="font-size:11px;color:#94a3b8;">(${sourceLabel})</span><br>
+        <b>100g:</b> ${p.cal} kcal | P: ${p.prot}g | K: ${p.carb}g | Y: ${p.fat}g | Şeker: ${p.sugar}g<br>
+        <span style="color:#38bdf8;font-size:12px;">Yediğim besinlere eklendi...</span>
       </div>`;
-
-    const searchInput = document.querySelector('input[placeholder*="ara"], input[placeholder*="Ara"], input[type="search"]');
-    if (searchInput) {
-      searchInput.value = p.name;
-      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
-    }
+    autoAddFoodToMeal(p);
+    setTimeout(() => closeBarcodeScanner(false), 1400);
   }
 
   async function lookupBarcode(code) {
@@ -1929,14 +2105,12 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
     modal.style.display = "flex";
     form.style.display = "none";
 
-    // 1. Yerel veritabanında ara
     const localDb = getLocalBarcodes();
     if (localDb[code]) {
       showProductResult(code, localDb[code], "Yerel Veritabanı");
       return;
     }
 
-    // 2. Open Food Facts v2 + v0 dene
     status.textContent = code + " aranıyor...";
     const urls = [
       `https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(code)}.json`,
@@ -1965,7 +2139,6 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
       } catch (e) {}
     }
 
-    // 3. Hiçbirinde yoksa manuel kayıt formunu aç
     status.innerHTML = `<span style="color:#fbbf24;"><b>${code}</b> veritabanında bulunamadı.</span> Aşağıdan bir kez kaydedersen artık hep otomatik gelir.`;
     form.style.display = "block";
   }
@@ -1988,9 +2161,101 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
     setLocalBarcode(code, item);
     showProductResult(code, item, "Yerel Veritabanına Kaydedildi");
   }
+
+  /* =========================================================
+     3) YAPAY ZEKA BESLENME ASİSTANI & AKILLI UYARILAR
+  ========================================================= */
+  function readPageNumber(regex) {
+    const txt = document.body.innerText || "";
+    const m = txt.match(regex);
+    return m ? parseFloat(m[1].replace(",", ".")) : null;
+  }
+
+  function getLiveStats() {
+    return {
+      targetCal: readPageNumber(/GÜNLÜK HEDEF\s*([\d.,]+)\s*kcal/i),
+      eatenCal: readPageNumber(/ALINAN KALORİ\s*([\d.,]+)\s*kcal/i),
+      leftCal: readPageNumber(/KALAN KALORİ\s*(-?[\d.,]+)\s*kcal/i),
+      waterMl: readPageNumber(/(\d+)\s*ml\s*Hedef:/i)
+    };
+  }
+
+  function buildAiAnalysis() {
+    const s = getLiveStats();
+    const alerts = [];
+    if (s.leftCal !== null && s.leftCal < 0) {
+      alerts.push(`⚠️ Günlük kalori hedefini ${Math.abs(Math.round(s.leftCal))} kcal aştın. Yarın dengelemek için 30 dk yürüyüş yapıp akşamı hafif tutabilirsin.`);
+    } else if (s.leftCal !== null) {
+      alerts.push(`✅ Günlük hedefine göre ${Math.round(s.leftCal)} kcal hakkın kaldı.`);
+    }
+    if (s.waterMl !== null && s.waterMl < 1200) {
+      alerts.push(`💧 Su tüketimin şu an ${s.waterMl} ml. En az 2–3 bardak daha su içmen önerilir.`);
+    }
+    return alerts.length ? alerts.join(" ") : "Şu an günlük verilerin dengeli görünüyor. Düzenli su içmeye ve protein almaya devam et.";
+  }
+
+  function toggleAiChat() {
+    const m = document.getElementById("dl-ai-modal");
+    const opening = m.style.display !== "flex";
+    m.style.display = opening ? "flex" : "none";
+    if (opening) {
+      const msgs = document.getElementById("dl-ai-msgs");
+      if (!msgs.dataset.analyzed) {
+        appendAiMsg(buildAiAnalysis(), "bot", true);
+        msgs.dataset.analyzed = "1";
+      }
+    }
+  }
+
+  function appendAiMsg(text, who, isAlert = false) {
+    const msgs = document.getElementById("dl-ai-msgs");
+    const div = document.createElement("div");
+    div.className = "ai-msg " + (who === "user" ? "ai-user" : (isAlert ? "ai-bot ai-alert" : "ai-bot"));
+    div.textContent = text;
+    msgs.appendChild(div);
+    msgs.scrollTop = msgs.scrollHeight;
+  }
+
+  function generateAiReply(q) {
+    const t = q.toLowerCase();
+    const s = getLiveStats();
+    if (t.includes("durum") || t.includes("analiz") || t.includes("kaldı") || t.includes("kalori")) {
+      return buildAiAnalysis();
+    }
+    if (t.includes("akşam") || t.includes("yemek") || t.includes("ne yiy")) {
+      if (s.leftCal !== null && s.leftCal < 350) {
+        return "Kalori hakkın az kalmış. 150g ızgara tavuk göğsü + bol yeşillikli salata (yaklaşık 260 kcal) ideal olur.";
+      }
+      return "Dengeli bir akşam öğünü için 200g ızgara tavuk/köfte + 4 yemek kaşığı bulgur pilavı + yoğurt tercih edebilirsin.";
+    }
+    if (t.includes("tatlı") || t.includes("şeker") || t.includes("kriz")) {
+      return "Tatlı krizinde önce 1 büyük bardak su iç ve 10 dk bekle. Geçmezse 1 kase tarçınlı yoğurt + 10 adet badem veya 1 adet muz çok iyi bir alternatiftir.";
+    }
+    if (t.includes("kaçır") || t.includes("abart") || t.includes("fazla")) {
+      return "Hiç moralini bozma, tek bir öğün sonucu değiştirmez. Öğün atlama; sadece sonraki öğünde protein ve sebzeye odaklanıp su tüketimini artır.";
+    }
+    if (t.includes("su")) {
+      return s.waterMl !== null
+        ? `Bugün ${s.waterMl} ml su içtin. Her öğünden önce 1 bardak su eklemek hedefe ulaşmanı kolaylaştırır.`
+        : "Günde ortalama 2.5–3 litre su içmek metabolizmanı ve tokluk hissini destekler.";
+    }
+    return buildAiAnalysis() + " Daha spesifik olarak 'akşam ne yiyeyim', 'tatlı krizi' veya 'kaçamak telafisi' yazabilirsin.";
+  }
+
+  function askAiQuick(text) {
+    appendAiMsg(text, "user");
+    setTimeout(() => appendAiMsg(generateAiReply(text), "bot"), 250);
+  }
+
+  function sendAiMsg() {
+    const inp = document.getElementById("dl-ai-input");
+    const text = (inp.value || "").trim();
+    if (!text) return;
+    inp.value = "";
+    appendAiMsg(text, "user");
+    setTimeout(() => appendAiMsg(generateAiReply(text), "bot"), 250);
+  }
 </script>
-</script>
-<!-- Mobil Barkod Okuyucu Modal -->
 </body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
