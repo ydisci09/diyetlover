@@ -1764,25 +1764,38 @@ function renderAll(){
 ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
 }
 </script>
-</script>
-<!-- Mobil Barkod Okuyucu Modal -->
+<!-- Mobil Barkod Okuyucu + Yerel Veritabanı -->
 <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
 <style>
   #barcode-modal {
     display: none; position: fixed; inset: 0; z-index: 99999;
-    background: rgba(0,0,0,0.88); align-items: center; justify-content: center; padding: 16px;
+    background: rgba(0,0,0,0.88); align-items: center; justify-content: center; padding: 14px;
   }
   #barcode-box {
-    width: 100%; max-width: 420px; background: #1e293b; color: #fff;
-    border-radius: 16px; padding: 16px; box-shadow: 0 20px 50px rgba(0,0,0,0.5);
+    width: 100%; max-width: 440px; max-height: 92vh; overflow-y: auto;
+    background: #1e293b; color: #fff; border-radius: 16px; padding: 16px;
+    box-shadow: 0 20px 50px rgba(0,0,0,0.5);
   }
   #barcode-reader { width: 100%; border-radius: 12px; overflow: hidden; margin: 10px 0; }
-  #barcode-status { font-size: 13px; color: #cbd5e1; margin-top: 8px; text-align: center; }
+  #barcode-status { font-size: 13px; color: #cbd5e1; margin-top: 8px; line-height: 1.5; }
   .btn-barcode-fab {
     display: inline-flex; align-items: center; gap: 6px;
     background: #10b981; color: #fff; border: none; border-radius: 10px;
     padding: 9px 14px; font-weight: 600; font-size: 13px; cursor: pointer;
     margin-bottom: 10px;
+  }
+  .bc-row { display: flex; gap: 8px; margin-top: 8px; }
+  .bc-input {
+    width: 100%; padding: 9px 10px; border-radius: 8px;
+    border: 1px solid #475569; background: #0f172a; color: #fff; font-size: 14px;
+  }
+  .bc-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 8px; }
+  .bc-btn {
+    border: none; border-radius: 8px; padding: 9px 12px;
+    font-weight: 600; font-size: 13px; cursor: pointer; color: #fff;
+  }
+  #bc-manual-form {
+    display: none; margin-top: 12px; padding-top: 12px; border-top: 1px solid #334155;
   }
 </style>
 
@@ -1790,21 +1803,65 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
   <div id="barcode-box">
     <div style="display:flex;justify-content:space-between;align-items:center;">
       <strong style="font-size:16px;">📷 Barkod Okut</strong>
-      <button type="button" onclick="closeBarcodeScanner()" style="background:#ef4444;color:#fff;border:none;border-radius:8px;padding:6px 12px;cursor:pointer;">Kapat</button>
+      <button type="button" onclick="closeBarcodeScanner()" class="bc-btn" style="background:#ef4444;">Kapat</button>
     </div>
+
     <div id="barcode-reader"></div>
-    <div style="display:flex;gap:8px;margin-top:8px;">
-      <input id="manual-barcode" type="text" placeholder="Veya barkod numarasını yaz..." style="flex:1;padding:8px 10px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#fff;">
-      <button type="button" onclick="lookupBarcode(document.getElementById('manual-barcode').value)" style="background:#3b82f6;color:#fff;border:none;border-radius:8px;padding:8px 12px;cursor:pointer;">Bul</button>
+
+    <div class="bc-row">
+      <input id="manual-barcode" class="bc-input" type="text" inputmode="numeric" placeholder="Barkod numarasını yaz...">
+      <button type="button" onclick="lookupBarcode(document.getElementById('manual-barcode').value)" class="bc-btn" style="background:#3b82f6;">Bul</button>
     </div>
-    <div id="barcode-status">Kamerayı ürünün barkoduna tutun.</div>
+
+    <div id="barcode-status">Kamerayı ürünün barkoduna tutun veya numarayı yazın.</div>
+
+    <!-- Veritabanında yoksa ürün ekleme formu -->
+    <div id="bc-manual-form">
+      <div style="font-size:13px;font-weight:600;color:#fbbf24;margin-bottom:6px;">
+        ➕ Bu barkodu kendi veritabanına kaydet:
+      </div>
+      <input id="bc-name" class="bc-input" type="text" placeholder="Ürün adı (örn: Pirinç Unu)">
+      <div class="bc-grid">
+        <input id="bc-cal" class="bc-input" type="number" step="0.1" placeholder="Kalori (100g)">
+        <input id="bc-prot" class="bc-input" type="number" step="0.1" placeholder="Protein g (100g)">
+        <input id="bc-carb" class="bc-input" type="number" step="0.1" placeholder="Karbonhidrat g (100g)">
+        <input id="bc-fat" class="bc-input" type="number" step="0.1" placeholder="Yağ g (100g)">
+      </div>
+      <input id="bc-sugar" class="bc-input" type="number" step="0.1" placeholder="Şeker g (100g)" style="margin-top:8px;">
+      <button type="button" onclick="saveLocalBarcode()" class="bc-btn" style="background:#10b981;width:100%;margin-top:10px;">
+        💾 Veritabanına Kaydet ve Kullan
+      </button>
+    </div>
   </div>
 </div>
 
 <script>
   let html5QrCode = null;
+  let lastScannedCode = "";
 
-  // Arama kutusunun yanına otomatik "Barkod Okut" butonu ekle
+  // Hazır yerel başlangıç veritabanı + tarayıcıda kaydedilen ürünler
+  const DEFAULT_LOCAL_BARCODES = {
+    "8690526011223": { name: "Eti Burçak Klasik", cal: 451, prot: 7.4, carb: 64.2, fat: 17.5, sugar: 19.0 },
+    "8690504065104": { name: "Ülker Çizi Kraker", cal: 462, prot: 8.5, carb: 63.0, fat: 19.0, sugar: 4.5 }
+  };
+
+  function getLocalBarcodes() {
+    try {
+      const saved = JSON.parse(localStorage.getItem("diyetlover_barcodes") || "{}");
+      return { ...DEFAULT_LOCAL_BARCODES, ...saved };
+    } catch (e) {
+      return { ...DEFAULT_LOCAL_BARCODES };
+    }
+  }
+
+  function setLocalBarcode(code, item) {
+    try {
+      const saved = JSON.parse(localStorage.getItem("diyetlover_barcodes") || "{}");
+      saved[code] = item;
+      localStorage.setItem("diyetlover_barcodes", JSON.stringify(saved));
+    } catch (e) {}
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
     const searchInput = document.querySelector('input[placeholder*="ara"], input[placeholder*="Ara"], input[type="search"]');
     if (searchInput && !document.getElementById("open-barcode-btn")) {
@@ -1820,62 +1877,120 @@ ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
 
   function openBarcodeScanner() {
     document.getElementById("barcode-modal").style.display = "flex";
+    document.getElementById("bc-manual-form").style.display = "none";
     document.getElementById("barcode-status").textContent = "Kamera başlatılıyor...";
     html5QrCode = new Html5Qrcode("barcode-reader");
     html5QrCode.start(
       { facingMode: "environment" },
-      { fps: 10, qrbox: { width: 250, height: 150 } },
+      { fps: 10, qrbox: { width: 250, height: 140 } },
       (decodedText) => {
-        closeBarcodeScanner();
+        document.getElementById("manual-barcode").value = decodedText;
+        closeBarcodeScanner(true);
         lookupBarcode(decodedText);
       },
       () => {}
-    ).catch(err => {
-      document.getElementById("barcode-status").textContent = "Kamera açılamadı. Barkodu elle yazabilirsiniz.";
+    ).catch(() => {
+      document.getElementById("barcode-status").textContent = "Kamera açılamadı. Barkodu elle yazıp 'Bul'a bas.";
     });
   }
 
-  function closeBarcodeScanner() {
-    document.getElementById("barcode-modal").style.display = "none";
+  function closeBarcodeScanner(keepModal = false) {
+    if (!keepModal) document.getElementById("barcode-modal").style.display = "none";
     if (html5QrCode) {
       html5QrCode.stop().catch(() => {});
       html5QrCode = null;
     }
   }
 
+  function showProductResult(code, p, sourceLabel) {
+    const status = document.getElementById("barcode-status");
+    document.getElementById("bc-manual-form").style.display = "none";
+    status.innerHTML =
+      `<div style="background:#0f172a;padding:10px;border-radius:10px;border:1px solid #10b981;">
+        <strong style="color:#34d399;">${p.name}</strong> <span style="font-size:11px;color:#94a3b8;">(${sourceLabel})</span><br>
+        <b>100g:</b> ${p.cal} kcal | P: ${p.prot}g | K: ${p.carb}g | Y: ${p.fat}g | Şeker: ${p.sugar}g
+      </div>`;
+
+    const searchInput = document.querySelector('input[placeholder*="ara"], input[placeholder*="Ara"], input[type="search"]');
+    if (searchInput) {
+      searchInput.value = p.name;
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  }
+
   async function lookupBarcode(code) {
     code = (code || "").trim();
     if (!code) return;
-    document.getElementById("barcode-modal").style.display = "flex";
-    document.getElementById("barcode-status").textContent = code + " aranıyor...";
-    try {
-      const res = await fetch(`https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(code)}.json`);
-      const data = await res.json();
-      if (data.status === 1 && data.product) {
-        const p = data.product;
-        const n = p.nutriments || {};
-        const name = p.product_name_tr || p.product_name || ("Ürün " + code);
-        const cal = Math.round((n["energy-kcal_100g"] || 0) * 10) / 10;
-        const prot = Math.round((n["proteins_100g"] || 0) * 10) / 10;
-        const carb = Math.round((n["carbohydrates_100g"] || 0) * 10) / 10;
-        const fat = Math.round((n["fat_100g"] || 0) * 10) / 10;
-        const sugar = Math.round((n["sugars_100g"] || 0) * 10) / 10;
-        document.getElementById("barcode-status").innerHTML =
-          `<b>${name}</b> (100g)<br>Kalori: ${cal} kcal | P: ${prot}g | K: ${carb}g | Y: ${fat}g | Şeker: ${sugar}g`;
-        // Arama kutusuna ürün adını otomatik yaz
-        const searchInput = document.querySelector('input[placeholder*="ara"], input[placeholder*="Ara"], input[type="search"]');
-        if (searchInput) {
-          searchInput.value = name;
-          searchInput.dispatchEvent(new Event("input", { bubbles: true }));
-        }
-      } else {
-        document.getElementById("barcode-status").textContent = "Ürün Open Food Facts veritabanında bulunamadı.";
-      }
-    } catch (e) {
-      document.getElementById("barcode-status").textContent = "Bağlantı hatası: Ürün bilgisi alınamadı.";
+    lastScannedCode = code;
+
+    const modal = document.getElementById("barcode-modal");
+    const status = document.getElementById("barcode-status");
+    const form = document.getElementById("bc-manual-form");
+    modal.style.display = "flex";
+    form.style.display = "none";
+
+    // 1. Yerel veritabanında ara
+    const localDb = getLocalBarcodes();
+    if (localDb[code]) {
+      showProductResult(code, localDb[code], "Yerel Veritabanı");
+      return;
     }
+
+    // 2. Open Food Facts v2 + v0 dene
+    status.textContent = code + " aranıyor...";
+    const urls = [
+      `https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(code)}.json`,
+      `https://tr.openfoodfacts.org/api/v0/product/${encodeURIComponent(code)}.json`
+    ];
+
+    for (const url of urls) {
+      try {
+        const res = await fetch(url);
+        const data = await res.json();
+        if (data.status === 1 && data.product) {
+          const pr = data.product;
+          const n = pr.nutriments || {};
+          const item = {
+            name: pr.product_name_tr || pr.product_name || ("Ürün " + code),
+            cal: Math.round((n["energy-kcal_100g"] || n["energy-kcal"] || 0) * 10) / 10,
+            prot: Math.round((n["proteins_100g"] || 0) * 10) / 10,
+            carb: Math.round((n["carbohydrates_100g"] || 0) * 10) / 10,
+            fat: Math.round((n["fat_100g"] || 0) * 10) / 10,
+            sugar: Math.round((n["sugars_100g"] || 0) * 10) / 10
+          };
+          setLocalBarcode(code, item);
+          showProductResult(code, item, "Open Food Facts → Kaydedildi");
+          return;
+        }
+      } catch (e) {}
+    }
+
+    // 3. Hiçbirinde yoksa manuel kayıt formunu aç
+    status.innerHTML = `<span style="color:#fbbf24;"><b>${code}</b> veritabanında bulunamadı.</span> Aşağıdan bir kez kaydedersen artık hep otomatik gelir.`;
+    form.style.display = "block";
+  }
+
+  function saveLocalBarcode() {
+    const code = (document.getElementById("manual-barcode").value || lastScannedCode || "").trim();
+    const name = document.getElementById("bc-name").value.trim();
+    if (!code || !name) {
+      alert("Barkod numarası ve ürün adı gerekli.");
+      return;
+    }
+    const item = {
+      name,
+      cal: parseFloat(document.getElementById("bc-cal").value) || 0,
+      prot: parseFloat(document.getElementById("bc-prot").value) || 0,
+      carb: parseFloat(document.getElementById("bc-carb").value) || 0,
+      fat: parseFloat(document.getElementById("bc-fat").value) || 0,
+      sugar: parseFloat(document.getElementById("bc-sugar").value) || 0
+    };
+    setLocalBarcode(code, item);
+    showProductResult(code, item, "Yerel Veritabanına Kaydedildi");
   }
 </script>
+</script>
+<!-- Mobil Barkod Okuyucu Modal -->
 </body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
