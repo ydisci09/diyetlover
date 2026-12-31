@@ -5,6 +5,9 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 
 JSON_DB = "diyetlover_data.json"
 ADMIN_PASS = "yusuf123"
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = "gemini-2.5-flash"
+
 DB_LOCK = threading.Lock()
 
 DEFAULT_FOODS = [
@@ -56,7 +59,7 @@ def load_json_db():
         data = {
             "users": [],
             "foods": [
-                {"id": i + 1, "name": f[0], "cal": f[1], "p": f[2], "c": f[3], "f": f[4], "s": f[5]}
+                {"id": i + 1, "name": f[0], "cal": f[1], "p": f[2], "c": f[3], "f": f[4], "s": f[5], "barcode": ""}
                 for i, f in enumerate(DEFAULT_FOODS)
             ],
             "days": {},
@@ -175,6 +178,63 @@ def search_online_foods(query):
         ONLINE_CACHE[key] = results
     return results
 
+def lookup_barcode_food(code):
+    clean = "".join(ch for ch in (code or "") if ch.isdigit())
+    if not clean:
+        return None
+
+    with DB_LOCK:
+        data = load_json_db()
+        for f in data["foods"]:
+            if str(f.get("barcode", "")).strip() == clean:
+                return f
+
+    try:
+        url = f"https://world.openfoodfacts.org/api/v2/product/{clean}.json"
+        off = fetch_off_url(url)
+        if off.get("status") != 1:
+            return None
+        p = off.get("product", {})
+        name = (p.get("product_name_tr") or p.get("product_name") or "").strip()
+        brand = (p.get("brands") or "").split(",")[0].strip()
+        n = p.get("nutriments", {})
+        cal = n.get("energy-kcal_100g") or n.get("energy-kcal")
+        if cal is None and n.get("energy_100g"):
+            try:
+                cal = float(n.get("energy_100g")) / 4.184
+            except Exception:
+                cal = None
+        if not name or cal is None:
+            return None
+
+        full_name = f"{brand} - {name}" if brand and norm_tr(brand) not in norm_tr(name) else name
+        full_name = full_name[:60]
+        food_obj = {
+            "name": full_name,
+            "cal": round(float(cal), 1),
+            "p": round(float(n.get("proteins_100g") or 0), 1),
+            "c": round(float(n.get("carbohydrates_100g") or 0), 1),
+            "f": round(float(n.get("fat_100g") or 0), 1),
+            "s": round(float(n.get("sugars_100g") or 0), 1),
+            "barcode": clean,
+        }
+
+        with DB_LOCK:
+            data = load_json_db()
+            nk = norm_tr(full_name)
+            existing = next((x for x in data["foods"] if norm_tr(x["name"]) == nk), None)
+            if existing:
+                existing["barcode"] = clean
+                food_obj = existing
+            else:
+                new_fid = max([x["id"] for x in data["foods"]], default=0) + 1
+                food_obj["id"] = new_fid
+                data["foods"].append(food_obj)
+            save_json_db(data)
+        return food_obj
+    except Exception:
+        return None
+
 hp = lambda p: hashlib.sha256(p.encode()).hexdigest()
 
 def calc(w, h, a, g, act, goal):
@@ -224,7 +284,42 @@ def check_and_touch_24h_streak(data, uid_str, touch=True):
         rem = max(0, int(86400 - elapsed))
         return {"active": True, "expired": False, "remaining_sec": rem, "streak_count": streak_cnt, "last_seen": st["last_seen_ts"]}
 
-HTML = """<!DOCTYPE html><html lang="tr"><head><meta charset="UTF-8"><title>DiyetLover</title><link rel="icon" id="fav" href="data:,"><style>
+def call_gemini_ai(prompt_text, context_text):
+    if GEMINI_API_KEY:
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+            full_prompt = (
+                "Sen DiyetLover uygulamasının samimi, pratik, Türkçe konuşan yapay zeka beslenme ve form asistanısın. "
+                "Yanıtların kısa, net, maddeli ve uygulanabilir olsun. Tıbbi teşhis koyma.\n\n"
+                f"KULLANICI VERİLERİ:\n{context_text}\n\n"
+                f"KULLANICI SORUSU:\n{prompt_text}"
+            )
+            payload = json.dumps({
+                "contents": [{"parts": [{"text": full_prompt}]}],
+                "generationConfig": {"temperature": 0.7, "maxOutputTokens": 600}
+            }).encode("utf-8")
+            req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            text = data["candidates"][0]["content"]["parts"][0]["text"]
+            return {"reply": text, "mode": "gemini"}
+        except Exception as exc:
+            return {"reply": f"⚠️ Gemini API bağlantısında hata oluştu: {exc}\n\n" + context_text, "mode": "error"}
+
+    return {"reply": build_local_ai_reply(prompt_text, context_text), "mode": "local"}
+
+def build_local_ai_reply(prompt_text, context_text):
+    q = norm_tr(prompt_text)
+    header = "🤖 Yerleşik Koç Modu (Canlı Gemini API için GEMINI_API_KEY ortam değişkenini ayarlayabilirsin.)\n\n"
+    if any(k in q for k in ["su", "hidrasyon", "bardak"]):
+        return header + f"Güncel verilerine göre:\n{context_text}\n\n💡 Su tüketimini gün içine yay: her ana öğünden önce 1 su bardağı (200 ml) içmek hedefe ulaşmanı kolaylaştırır."
+    if any(k in q for k in ["protein", "kas", "makro"]):
+        return header + f"Makro özetin:\n{context_text}\n\n💪 Protein açığın varsa haşlanmış yumurta, tavuk göğsü (100g = 31g P), ton balığı veya süzme yoğurt/lor peyniri ekleyebilirsin."
+    if any(k in q for k in ["aksam", "yemek", "ne yiyeyim", "oneri", "kalori"]):
+        return header + f"Bugünkü tablon:\n{context_text}\n\n🍽️ Pratik öneriler:\n• Düşük kalori kaldıysa: 150g ızgara tavuk göğsü + bol salata\n• Orta kalori kaldıysa: 1 kase mercimek çorbası + 150g köfte + 4 yemek kaşığı bulgur pilavı\n• Yüksek kalori kaldıysa: 100g makarna + 180g tavuk göğsü + 1 bardak ayran"
+    return header + f"İşte güncel durumun:\n{context_text}\n\nİstersen bana \"akşam ne yiyeyim?\", \"proteinim yeterli mi?\" veya \"su hedefim nasıl?\" gibi sorular sorabilirsin."
+
+HTML = """<!DOCTYPE html><html lang="tr"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>DiyetLover</title><link rel="icon" id="fav" href="data:,"><script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script><style>
 :root{
   --bg-page:#090b0e;
   --ov-bg:rgba(9,11,14,0.56);
@@ -268,7 +363,6 @@ body{margin:0;color:var(--text-main);display:flex;justify-content:center;align-i
 .bg{position:fixed;inset:0;z-index:-2;background-size:cover;background-position:center;transition:background-image 1.2s ease-in-out;background-image:url('https://images.unsplash.com/photo-1512621776951-a57141f2eefd?auto=format&fit=crop&w=1600&q=80')}
 .ov{position:fixed;inset:0;z-index:-1;background:var(--ov-bg);backdrop-filter:blur(2px)}
 
-/* ===== AÇILIŞ LOGO EKRANI (1.5 sn) ===== */
 #splash{position:fixed;inset:0;z-index:300;background:#f9faf7;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;opacity:1;visibility:visible;transition:opacity 0.5s ease,visibility 0.5s ease}
 #splash.out{opacity:0;visibility:hidden;pointer-events:none}
 #splash img{width:min(70vw,400px);height:auto;display:block;mix-blend-mode:multiply;animation:splashLogoIn 0.8s cubic-bezier(0.2,0.8,0.2,1) both}
@@ -431,6 +525,50 @@ table.adm-tbl tr:hover td{background:rgba(16,185,129,0.06)}
 .pill-over{background:rgba(239,68,68,0.18);color:#ef4444;border:1px solid #ef4444}
 .pill-empty{background:rgba(148,163,184,0.15);color:var(--text-muted);border:1px solid var(--panel-border)}
 
+/* MOBİL BARKOD GİRİŞ KUTUSU */
+.barcode-manual-row{display:flex;gap:8px;margin-top:12px;align-items:stretch}
+.barcode-manual-row input{margin:0;flex:1;min-width:0;font-size:16px}
+.barcode-manual-row button{width:auto;white-space:nowrap;padding:0 16px;font-size:14px}
+
+/* SAĞ ALT YAPAY ZEKA AMBLEMİ & SOHBET */
+#ai_fab{
+  position:fixed;right:22px;bottom:22px;z-index:120;
+  width:64px;height:64px;border-radius:50%;padding:0;
+  background:linear-gradient(135deg,#6366f1,#8b5cf6 50%,#ec4899);
+  color:#fff;border:2px solid rgba(255,255,255,0.45);
+  box-shadow:0 10px 28px rgba(139,92,246,0.55),0 0 0 0 rgba(139,92,246,0.5);
+  display:flex;align-items:center;justify-content:center;cursor:pointer;
+  animation:aiPulse 2.4s infinite;
+}
+#ai_fab:hover{transform:scale(1.08) rotate(6deg)}
+#ai_fab svg{width:30px;height:30px}
+@keyframes aiPulse{
+  0%{box-shadow:0 10px 28px rgba(139,92,246,0.55),0 0 0 0 rgba(139,92,246,0.45)}
+  70%{box-shadow:0 10px 28px rgba(139,92,246,0.55),0 0 0 14px rgba(139,92,246,0)}
+  100%{box-shadow:0 10px 28px rgba(139,92,246,0.55),0 0 0 0 rgba(139,92,246,0)}
+}
+#ai_chat_box{
+  position:fixed;right:22px;bottom:98px;z-index:125;
+  width:min(380px,calc(100vw - 32px));height:500px;max-height:74vh;
+  background:var(--card-bg);backdrop-filter:blur(16px);
+  border:1px solid rgba(139,92,246,0.55);border-radius:20px;
+  box-shadow:0 20px 50px rgba(0,0,0,0.65);
+  display:flex;flex-direction:column;overflow:hidden;
+}
+.ai-head{background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.ai-head b{font-size:15px;display:flex;align-items:center;gap:6px}
+.ai-close{background:rgba(255,255,255,0.2);color:#fff;border:none;border-radius:8px;width:30px;height:30px;padding:0;font-size:15px;cursor:pointer}
+.ai-msgs{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:9px}
+.ai-msg{padding:10px 12px;border-radius:13px;font-size:13.5px;line-height:1.45;white-space:pre-wrap;max-width:90%}
+.ai-msg.bot{background:var(--panel-bg);border:1px solid var(--panel-border);align-self:flex-start;color:var(--text-main)}
+.ai-msg.usr{background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;align-self:flex-end}
+.ai-quick{display:flex;gap:5px;flex-wrap:wrap;padding:6px 10px;border-top:1px solid var(--panel-border);background:var(--sub-bg)}
+.ai-qbtn{width:auto;padding:5px 9px;font-size:11px;font-weight:700;border-radius:14px;background:rgba(139,92,246,0.16);border:1px solid rgba(139,92,246,0.45);color:var(--text-main)}
+.ai-qbtn:hover{background:#8b5cf6;color:#fff}
+.ai-input-row{display:flex;gap:6px;padding:9px 10px;border-top:1px solid var(--panel-border);background:var(--panel-bg)}
+.ai-input-row input{margin:0;padding:9px 11px;font-size:13px}
+.ai-input-row button{width:auto;padding:0 14px;font-size:13px;background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff}
+
 .hidden{display:none !important}
 </style></head><body><div class="bg" id="bg"></div><div class="ov"></div>
 
@@ -452,8 +590,8 @@ table.adm-tbl tr:hover td{background:rgba(16,185,129,0.06)}
 
   <div class="hero-badges">
     <div class="hbadge"><span>📅</span>Günlük Kalori Takibi</div>
-    <div class="hbadge"><span>⚖️</span>Güncel Kilo & Form</div>
-    <div class="hbadge"><span>🛡️</span>Yönetici Kontrol Paneli</div>
+    <div class="hbadge"><span>📷</span>Barkod Tarama</div>
+    <div class="hbadge"><span>✨</span>Gemini AI Asistan</div>
   </div>
 
   <div class="tabs">
@@ -645,7 +783,10 @@ table.adm-tbl tr:hover td{background:rgba(16,185,129,0.06)}
       <div class="panel">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
           <b style="font-size:17px">🍽️ Yediğin Besini ve Ölçüsünü Seç <span id="active_date_lbl" style="color:#10b981;font-size:14px"></span></b>
-          <button class="edit sm" onclick="toggleOnlinePanel()">🔍 İnternetten Marka/Besin Bul veya Kendin Ekle</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="adm-btn sm" onclick="openBarcodeModal()">📷 Barkod Okut</button>
+            <button class="edit sm" onclick="toggleOnlinePanel()">🔍 İnternetten Marka/Besin Bul veya Kendin Ekle</button>
+          </div>
         </div>
 
         <div id="quick_foods_bar" class="quick-bar hidden"></div>
@@ -770,6 +911,33 @@ table.adm-tbl tr:hover td{background:rgba(16,185,129,0.06)}
   </div>
 </div>
 
+<!-- SAĞ ALT YAPAY ZEKA AMBLEMİ & SOHBET KUTUSU -->
+<button id="ai_fab" class="hidden" title="DiyetLover Yapay Zeka Asistanı" onclick="toggleAiChat()">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4L12 2z"/>
+    <path d="M19 3l.8 2.2L22 6l-2.2.8L19 9l-.8-2.2L16 6l2.2-.8L19 3z"/>
+  </svg>
+</button>
+
+<div id="ai_chat_box" class="hidden">
+  <div class="ai-head">
+    <b>✨ DiyetLover AI Asistan</b>
+    <button class="ai-close" onclick="toggleAiChat()">✕</button>
+  </div>
+  <div class="ai-msgs" id="ai_msgs">
+    <div class="ai-msg bot">Merhaba! Bugünkü kalori, makro, su ve kilo verilerine göre sana özel öneriler verebilirim. Ne sormak istersin?</div>
+  </div>
+  <div class="ai-quick">
+    <button type="button" class="ai-qbtn" onclick="askAiQuick('Kalan kalorime göre akşam ne yiyeyim?')">🍽️ Akşam önerisi</button>
+    <button type="button" class="ai-qbtn" onclick="askAiQuick('Bugünkü protein ve makro dengem nasıl?')">💪 Makro analizi</button>
+    <button type="button" class="ai-qbtn" onclick="askAiQuick('Su tüketimim yeterli mi?')">💧 Su durumu</button>
+  </div>
+  <div class="ai-input-row">
+    <input id="ai_inp" placeholder="Sorunu yaz..." onkeydown="if(event.key==='Enter')sendAiMsg()">
+    <button type="button" onclick="sendAiMsg()">Gönder</button>
+  </div>
+</div>
+
 <!-- YÖNETİCİ: ÖĞRENCİ DETAY İNCELEME & NOT MODALI -->
 <div class="modal-backdrop hidden" id="adm_student_modal" onclick="if(event.target===this)closeAdminStudentModal()">
   <div class="modal-card" style="max-width:740px">
@@ -828,8 +996,502 @@ table.adm-tbl tr:hover td{background:rgba(16,185,129,0.06)}
   </div>
 </div>
 
+<!-- MOBİL UYUMLU BARKOD OKUMA & OTOMATİK KAYDETME MODALI -->
+<div class="modal-backdrop hidden" id="barcode_modal" onclick="if(event.target===this)closeBarcodeModal()">
+  <div class="modal-card" style="max-width:460px;padding:18px">
+    <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--panel-border);padding-bottom:10px">
+      <b style="font-size:18px">📷 Barkod Tara & Otomatik Kaydet</b>
+      <button class="del sm" onclick="closeBarcodeModal()">✕ Kapat</button>
+    </div>
+
+    <div id="barcode_reader" style="width:100%;margin-top:12px;border-radius:14px;overflow:hidden;background:#000;min-height:220px"></div>
+    <div id="barcode_status" style="margin-top:10px;font-size:13px;font-weight:700;text-align:center;color:var(--text-sub)">
+      Kamerayı ürün barkoduna tut...
+    </div>
+
+    <div class="barcode-manual-row">
+      <input id="barcode_manual" type="tel" inputmode="numeric" placeholder="Barkod numarasını elle gir..." onkeydown="if(event.key==='Enter')submitManualBarcode()">
+      <button type="button" onclick="submitManualBarcode()">Bul & Kaydet</button>
+    </div>
+
+    <div id="barcode_not_found" class="hidden" style="margin-top:12px;padding:12px;border-radius:12px;border:1px solid #f59e0b;background:rgba(245,158,11,0.12)">
+      <div style="font-size:13px;font-weight:800;color:#f59e0b;margin-bottom:6px">
+        Ürün internette bulunamadı. 1 kere kaydet, sonraki okutmalarda direkt gelsin:
+      </div>
+      <input id="bm_name" placeholder="Ürün / Marka Adı" style="margin:4px 0">
+      <div class="row">
+        <input id="bm_cal" type="number" step="any" placeholder="100g Kalori (kcal)" style="margin:4px 0">
+        <input id="bm_p" type="number" step="any" placeholder="Protein (g)" style="margin:4px 0">
+      </div>
+      <div class="row">
+        <input id="bm_c" type="number" step="any" placeholder="Karb (g)" style="margin:4px 0">
+        <input id="bm_f" type="number" step="any" placeholder="Yağ (g)" style="margin:4px 0">
+      </div>
+      <button style="margin-top:8px" onclick="saveManualBarcodeFood()">💾 Bu Barkodla Kaydet ve Seç</button>
+    </div>
+  </div>
+</div>
+
 <script>
-/* ===== LOGO / AÇILIŞ EKRANI ===== */
+const LOGO_ICON='data:image/webp;base64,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" alt="DiyetLover">
+  <div class="splash-bar"><i></i></div>
+</div>
+
+<!-- 1. GİRİŞ EKRANI -->
+<div class="card hidden" id="s1">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+    <span style="font-size:12px;font-weight:800;color:#10b981;letter-spacing:0.6px">🥗 AKILLI BESLENME & FORM TAKİP SİSTEMİ</span>
+    <button class="theme-btn" onclick="toggleTheme()">☀️ Aydınlık Tema</button>
+  </div>
+  <img class="app-logo logo-login" id="login_hero_icon" alt="DiyetLover">
+  <h1>DiyetLover</h1>
+  <div class="sub" id="login_sub">Öğrenci & Yönetici Form Takip Platformu</div>
+
+  <div class="hero-badges">
+    <div class="hbadge"><span>📅</span>Günlük Kalori Takibi</div>
+    <div class="hbadge"><span>📷</span>Barkod Tarama</div>
+    <div class="hbadge"><span>✨</span>Gemini AI Asistan</div>
+  </div>
+
+  <div class="tabs">
+    <div id="t1" class="tab active" onclick="sm('login')">Öğrenci Girişi</div>
+    <div id="t2" class="tab" onclick="sm('reg')">Kayıt Ol</div>
+    <div id="t3" class="tab admin-tab" onclick="sm('admin')">🛡️ Yönetici Girişi</div>
+  </div>
+
+  <form id="user_auth_form" autocomplete="off" onsubmit="event.preventDefault();auth()">
+    <input type="text" style="display:none" autocomplete="username">
+    <input type="password" style="display:none" autocomplete="new-password">
+    <input id="u" name="dl_user_field" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Öğrenci Kullanıcı Adınız">
+    <input id="p" name="dl_pass_field" type="password" autocomplete="new-password" placeholder="Şifreniz">
+    <button id="ab" type="submit">Öğrenci Girişi Yap →</button>
+  </form>
+
+  <form id="admin_auth_form" class="hidden" autocomplete="off" onsubmit="event.preventDefault();adminLogin()">
+    <div style="background:rgba(245,158,11,0.14);border:1px solid #f59e0b;border-radius:11px;padding:10px 12px;font-size:13px;color:var(--text-sub);margin-bottom:10px">
+      🛡️ <b>Yönetici & Antrenör Paneli:</b> Tüm öğrencilerinizin günlük kalori alımını, güncel kilosunu ve form durumunu görüntülemek için yönetici şifresini girin.
+    </div>
+    <input id="adm_pass" type="password" autocomplete="new-password" placeholder="Yönetici Şifresi">
+    <button type="submit" class="adm-btn">🛡️ Yönetici Paneline Giriş Yap →</button>
+  </form>
+
+  <div id="e1" style="color:#ef4444;text-align:center;margin-top:10px;font-size:14px"></div>
+</div>
+
+<!-- 2. ÖĞRENCİ PROFİL & HEDEF FORMU -->
+<div class="card hidden" id="s2">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
+    <button class="sec sm" onclick="goHome()">🏠 İlk Girişe Dön</button>
+    <button class="theme-btn" onclick="toggleTheme()">☀️ Aydınlık Tema</button>
+  </div>
+  <img class="app-logo logo-s2" alt="DiyetLover">
+  <h1 id="wt">Profil Bilgileri</h1>
+  <div class="sub">BMR ve Günlük Kalori Hedefi Hesaplama</div>
+  <div class="row"><input id="w" type="number" step="0.1" placeholder="Kilo (kg)"><input id="h" type="number" placeholder="Boy (cm)"></div>
+  <div class="row"><input id="a" type="number" placeholder="Yaş"><select id="g"><option value="male">Erkek</option><option value="female">Kadın</option></select></div>
+  <select id="act"><option value="1.2">Hareketsiz</option><option value="1.375">Az Hareketli</option><option value="1.55" selected>Orta Hareketli</option><option value="1.725">Çok Hareketli</option></select>
+  <div class="row"><select id="pr"><option>Fitness</option><option>Futbol</option><option>Atletizm</option><option>Standart</option></select>
+  <select id="gl"><option value="lose">Kilo Verme</option><option value="maintain" selected>Kilo Koruma</option><option value="gain">Kilo Alma</option></select></div>
+  <button onclick="save()">Hesapla ve Kaydet</button>
+  <button id="back-dash-btn" class="sec hidden" style="margin-top:8px" onclick="s2.classList.add('hidden');s3.classList.remove('hidden')">← Takip Ekranına Dön</button>
+  <div id="e2" style="color:#ef4444;text-align:center;margin-top:8px"></div>
+</div>
+
+<!-- 3. ÖĞRENCİ (MÜŞTERİ) PANELİ -->
+<div class="card wide hidden" id="s3">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px">
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+    <img class="app-logo logo-head" alt="DiyetLover">
+    <div class="user-hero-header">
+      <div class="user-avatar" id="u_avatar">U</div>
+      <div>
+        <div class="user-greeting-top">✨ Hoş Geldin, Öğrenci Paneli</div>
+        <div class="user-name-title" id="du">Kullanıcı</div>
+        <div class="user-chips" id="dm_chips"></div>
+      </div>
+    </div>
+    </div>
+
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <div class="date-pill">
+        <button class="sec sm" style="padding:5px 9px;font-size:12px" onclick="goPrevDay()">◀ Önceki Gün</button>
+        <div class="date-trigger" onclick="openDatePicker()">
+          <span style="font-size:13px">📅</span>
+          <input type="date" id="sel_date" onchange="onDateChange()" onclick="event.stopPropagation()">
+        </div>
+        <button class="sm" style="padding:5px 9px;font-size:12px" onclick="goNextDay()">Sonraki Gün ▶</button>
+      </div>
+      <button class="theme-btn" onclick="toggleTheme()">☀️ Aydınlık Tema</button>
+      <button class="sec sm" onclick="openWeeklyReportModal()">📊 Rapor & Analiz</button>
+      <button class="sec sm" onclick="exportStudentReport()">📥 Besin Geçmişini İndir</button>
+      <button class="edit sm" onclick="openProfileModal()">👤 Profilim & Özet</button>
+      <button class="del sm" onclick="goHome()">🏠 İlk Girişe Dön</button>
+    </div>
+  </div>
+
+  <div id="coach_note_banner" class="coach-banner hidden">
+    <span style="font-size:22px">📌</span>
+    <div>
+      <b style="color:#f59e0b">Yönetici / Antrenör Notu:</b>
+      <span id="coach_note_text" style="margin-left:6px"></span>
+    </div>
+  </div>
+
+  <div class="top-journey">
+    <div class="streak-box">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
+        <b style="font-size:15px">🔥 1 Haftalık Seri Geçmişi <span id="streak_count" style="color:#f97316;font-size:13px">(0/7)</span></b>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <span id="timer_24h" class="timer-pill">⏳ 24s 00dk</span>
+          <button class="sec sm" style="padding:4px 10px;font-size:12px;border:1px solid #f97316" onclick="openFlameHistoryModal()">📜 Tüm Günler (<span id="total_flames_badge">0</span>)</button>
+        </div>
+      </div>
+      <div id="streak_24h_note" style="font-size:11px;color:var(--text-muted);margin-top:3px">Her gün ayrı kaydedilir; kutulara basarak o günün besin ve kalorisine dönebilirsin.</div>
+      <div class="streak-days" id="streak_days"></div>
+      <div class="streak-pop hidden" id="streak_pop"></div>
+    </div>
+
+    <div class="evo-box">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <b style="font-size:15px">🏆 3 Aylık Dönüşüm Serüveni</b>
+        <span id="evo_badge" style="font-size:12px;font-weight:800;color:#10b981">1. Gün • Başlangıç</span>
+      </div>
+      <div style="font-size:11px;color:var(--text-muted);margin-top:2px">Tarih ilerledikçe formun ve motivasyonun adım adım zirveye taşınır</div>
+      <div class="evo-stages" id="evo_stages"></div>
+    </div>
+  </div>
+
+  <div class="dash-layout">
+    <div>
+      <div class="fancy-water">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <b style="font-size:17px">💧 Günlük Su Takibi</b>
+          <span id="w_pct_badge" style="background:#0284c7;color:#fff;padding:3px 9px;border-radius:8px;font-size:12px;font-weight:800">0%</span>
+        </div>
+        <div class="water-ring-wrap">
+          <div class="water-orb">
+            <div class="water-wave" id="w_wave" style="height:0%"></div>
+            <span id="w_pct">0%</span>
+          </div>
+          <div>
+            <div style="font-size:24px;font-weight:900;color:#38bdf8"><span id="w_cur">0</span> ml</div>
+            <div style="font-size:13px;color:var(--text-sub);font-weight:600">Hedef: <b id="w_goal">2500</b> ml</div>
+            <div style="font-size:12px;color:var(--text-muted);margin-top:2px" id="w_glasses">0.0 Bardak içildi</div>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px">
+          <button class="wat sm" style="width:100%" onclick="addWater(200)">🥛 +1 Bardak (200ml)</button>
+          <button class="wat sm" style="width:100%" onclick="addWater(500)">🧴 +1 Şişe (500ml)</button>
+        </div>
+        <button class="sec sm" style="width:100%;margin-top:7px" onclick="addWater(-200)">↩ 200 ml Geri Al</button>
+      </div>
+
+      <div class="fancy-weight">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <b style="font-size:17px">⚖️ Güncel Kilo</b>
+          <span class="w-badge" id="w_diff">Başlangıç</span>
+        </div>
+        <div class="w-hero">
+          <div>
+            <span style="font-size:12px;color:var(--text-muted);display:block;font-weight:700">SON TARTIM</span>
+            <b id="cur_weight_big" style="font-size:28px;font-weight:900;color:#10b981">-- kg</b>
+          </div>
+          <div style="text-align:right">
+            <span style="font-size:12px;color:var(--text-muted);display:block;font-weight:700">HEDEF</span>
+            <b id="goal_label_short" style="font-size:14px;color:var(--text-main)">Kilo Koruma</b>
+          </div>
+        </div>
+        <div style="display:flex;gap:7px">
+          <input id="new_w" type="number" step="0.1" placeholder="Yeni kilo (Örn: 81.2)" style="margin:0">
+          <button class="sm" style="white-space:nowrap;padding:0 14px" onclick="logWeight()">Güncelle</button>
+        </div>
+        <div class="wlist" id="weight_hist"></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="sgrid">
+        <div class="sbox"><span>GÜNLÜK HEDEF</span><b id="rc">0 kcal</b></div>
+        <div class="sbox" style="border-color:#3b82f6"><span>ALINAN KALORİ</span><b id="rtaken" style="color:#3b82f6">0 kcal</b></div>
+        <div class="sbox" style="border-color:#10b981"><span>KALAN KALORİ</span><b id="rrem" style="color:#10b981">0 kcal</b></div>
+      </div>
+
+      <div class="macros">
+        <div class="m" style="border-bottom:4px solid #3b82f6">
+          <div class="mtitle" style="color:#3b82f6">PROTEİN</div>
+          <div class="mval" id="mp">0g</div>
+          <div class="msub" id="mp_t">Hedef: 0g</div>
+        </div>
+        <div class="m" style="border-bottom:4px solid #f97316">
+          <div class="mtitle" style="color:#f97316">KARBONHİDRAT</div>
+          <div class="mval" id="mc">0g</div>
+          <div class="msub" id="mc_t">Hedef: 0g</div>
+        </div>
+        <div class="m" style="border-bottom:4px solid #eab308">
+          <div class="mtitle" style="color:#eab308">YAĞ</div>
+          <div class="mval" id="mf">0g</div>
+          <div class="msub" id="mf_t">Hedef: 0g</div>
+        </div>
+        <div class="m" style="border-bottom:4px solid #ef4444">
+          <div class="mtitle" style="color:#ef4444">ŞEKER</div>
+          <div class="mval" id="ms">0g</div>
+          <div class="msub" id="ms_t">Limit: &lt;0g</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+          <b style="font-size:17px">🍽️ Yediğin Besini ve Ölçüsünü Seç <span id="active_date_lbl" style="color:#10b981;font-size:14px"></span></b>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="adm-btn sm" onclick="openBarcodeModal()">📷 Barkod Okut</button>
+            <button class="edit sm" onclick="toggleOnlinePanel()">🔍 İnternetten Marka/Besin Bul veya Kendin Ekle</button>
+          </div>
+        </div>
+
+        <div id="quick_foods_bar" class="quick-bar hidden"></div>
+
+        <div id="nfb" class="hidden" style="background:var(--sub-bg);padding:14px;border-radius:12px;margin-bottom:14px;border:1px solid #3b82f6">
+          <div style="font-size:14px;color:#3b82f6;font-weight:700;margin-bottom:8px">1. Marka veya Besin Ara (Büyük/Küçük Harf Farketmez, Yazınca Anında Çıkar):</div>
+          <div style="display:flex;gap:8px">
+            <input id="oq" placeholder="Örn: eti, ülker, pınar, torku, içim, sütaş, pirinç patlağı..." oninput="onOnlineInput()" onkeydown="if(event.key==='Enter')searchOnline(true)" style="margin:0">
+            <button class="edit sm" style="white-space:nowrap;padding:0 16px;font-size:14px" onclick="searchOnline(true)">İnternette Ara</button>
+          </div>
+          <div id="ores" style="max-height:220px;overflow-y:auto;margin-top:6px"></div>
+
+          <div style="border-top:1px solid var(--panel-border);margin:12px 0 8px;padding-top:10px;font-size:14px;color:#10b981;font-weight:700">2. Veya 100g Değerlerini Kendin Yazarak Ekle:</div>
+          <div class="row"><input id="nfn" placeholder="Besin / Marka Adı"><input id="nfc" type="number" placeholder="100g Kalorisi (kcal)"></div>
+          <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px"><input id="nfp" type="number" placeholder="Protein (g)"><input id="nfcb" type="number" placeholder="Karb (g)"><input id="nff" type="number" placeholder="Yağ (g)"><input id="nfs" type="number" placeholder="Şeker (g)"></div>
+          <button onclick="addFood()">Listeye Kaydet</button>
+        </div>
+
+        <input id="fsearch" placeholder="🔎 Yüklü besinler ve markalar içinde ara (örn: eti, ülker, pınar, tavuk, ekmek)..." oninput="filterFoods()" style="margin-bottom:8px;border-color:#10b981">
+        <div class="row4">
+          <div><label style="font-size:13px;color:var(--text-sub);font-weight:600">Besin Seç</label><select id="sf" onchange="prev()"></select></div>
+          <div><label style="font-size:13px;color:var(--text-sub);font-weight:600">Miktar / Adet</label><input id="ig" type="number" value="100" min="0.1" step="any" oninput="prev()" style="font-weight:700;font-size:16px"></div>
+          <div>
+            <label style="font-size:13px;color:var(--text-sub);font-weight:600">Ölçü Birimi</label>
+            <select id="sunit" onchange="onUnitChange()">
+              <option value="1" data-label="Gram">Gram (g)</option>
+              <option value="200" data-label="Su Bardağı">1 Su Bardağı (200g)</option>
+              <option value="100" data-label="Çay Bardağı">1 Çay Bardağı (100g)</option>
+              <option value="15" data-label="Yemek Kaşığı">1 Yemek Kaşığı (15g)</option>
+              <option value="7" data-label="Tatlı Kaşığı">1 Tatlı Kaşığı (7g)</option>
+              <option value="200" data-label="Kepçe">1 Kepçe (200g)</option>
+              <option value="250" data-label="Kase / Porsiyon">1 Kase / Tabak (250g)</option>
+              <option value="30" data-label="Dilim">1 Dilim (30g)</option>
+              <option value="60" data-label="Çeyrek Ekmek">Çeyrek Ekmek (60g)</option>
+              <option value="125" data-label="Yarım Ekmek">Yarım Ekmek (125g)</option>
+              <option value="60" data-label="Adet (Orta Boy)">1 Adet / Yumurta (60g)</option>
+              <option value="100" data-label="Avuç İçi">1 Avuç İçi (100g)</option>
+            </select>
+          </div>
+          <div><label style="font-size:13px;color:var(--text-sub);font-weight:600">Öğün Seç</label><select id="sm_meal"><option>Kahvaltı</option><option>Öğle Yemeği</option><option>Akşam Yemeği</option><option>Aperatif / Diğer</option></select></div>
+        </div>
+
+        <div class="prev-box" id="pbar"></div>
+        <button onclick="addLog()" style="font-size:17px;padding:15px">➕ Besini Listeye Ekle</button>
+      </div>
+
+      <div class="mgrid" id="mgrid"></div>
+
+      <div style="margin-top:14px">
+        <button onclick="saveDayExplicit()" style="background:linear-gradient(135deg,#059669,#10b981);color:#fff;font-size:17px;padding:15px;box-shadow:0 8px 20px rgba(16,185,129,0.3)">
+          💾 Bu Günün Besinlerini Kaydet
+        </button>
+        <div id="save_banner" class="save-banner hidden">
+          <span id="save_banner_txt">✅ Kaydedildi</span>
+          <span style="font-size:12px;color:var(--text-sub)">Her gün ayrı kaydedilir; geri dönünce bu gün açılır.</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div style="font-size:13px;color:var(--text-muted);text-align:center;margin-top:14px">⚠️ Bu uygulama tıbbi tavsiye değildir. (Bazal Metabolizma Hızı: <b id="rb" style="color:var(--text-main)">0</b> kcal)</div>
+</div>
+
+<!-- 4. YÖNETİCİ PANELİ -->
+<div class="card wide hidden" id="s4">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;border-bottom:1px solid var(--panel-border);padding-bottom:14px">
+    <div>
+      <div style="display:flex;align-items:center;gap:10px">
+        <img class="app-logo logo-adm" alt="DiyetLover">
+        <span style="background:#f59e0b;color:#0f172a;padding:3px 9px;border-radius:7px;font-size:12px;font-weight:900">🛡️ YÖNETİCİ KONTROL MERKEZİ</span>
+        <span id="adm_date_badge" style="color:#10b981;font-weight:800;font-size:14px"></span>
+      </div>
+      <h1 style="text-align:left;font-size:25px;margin-top:4px">Öğrenci Form & Kalori Takip Sistemi</h1>
+      <div class="sub" style="text-align:left;margin:2px 0 0">Tüm öğrencilerinizin güncel kilosunu, günlük aldığı kaloriyi ve öğün detaylarını canlı izleyin</div>
+    </div>
+
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <div class="date-pill">
+        <button class="sec sm" style="padding:5px 9px;font-size:12px" onclick="admShiftDay(-1)">◀ Önceki Gün</button>
+        <div class="date-trigger" onclick="openAdmDatePicker()">
+          <span style="font-size:13px">📅</span>
+          <input type="date" id="adm_date" onchange="loadAdminDashboard()" onclick="event.stopPropagation()">
+        </div>
+        <button class="sm" style="padding:5px 9px;font-size:12px" onclick="admShiftDay(1)">Sonraki Gün ▶</button>
+      </div>
+      <button class="sec sm" onclick="exportAdminReport()">📥 Excel Raporu İndir</button>
+      <button class="sec sm" onclick="downloadBackup()">💾 Tüm Verileri Yedekle</button>
+      <button class="edit sm" onclick="loadAdminDashboard()">🔄 Yenile</button>
+      <button class="theme-btn" onclick="toggleTheme()">☀️ Aydınlık Tema</button>
+      <button class="del sm" onclick="goHome()">🚪 Çıkış Yap</button>
+    </div>
+  </div>
+
+  <div class="adm-kpi-grid" id="adm_kpis"></div>
+
+  <div style="display:flex;gap:10px;margin:12px 0;flex-wrap:wrap;align-items:center">
+    <input id="adm_search" placeholder="🔎 Öğrenci adı veya branşa göre filtrele (Örn: Yusuf, Fitness)..." oninput="renderAdminTable()" style="margin:0;flex:1;min-width:240px;border-color:#f59e0b">
+    <select id="adm_filter_status" onchange="renderAdminTable()" style="margin:0;width:auto;min-width:200px">
+      <option value="all">Tüm Öğrenciler</option>
+      <option value="active">Bugün Besin Girenler</option>
+      <option value="target_ok">Hedef Kaloriyi Tutturanlar</option>
+      <option value="empty">Henüz Giriş Yapmayanlar</option>
+    </select>
+  </div>
+
+  <div class="table-wrap">
+    <table class="adm-tbl">
+      <thead>
+        <tr>
+          <th>Öğrenci</th>
+          <th>Branş & Hedef</th>
+          <th>Güncel Kilo & Değişim</th>
+          <th>Alınan / Hedef Kalori</th>
+          <th>Makrolar (P / K / Y)</th>
+          <th>Su Tüketimi</th>
+          <th>Durum</th>
+          <th>İşlem</th>
+        </tr>
+      </thead>
+      <tbody id="adm_tbody"></tbody>
+    </table>
+  </div>
+</div>
+
+<!-- SAĞ ALT YAPAY ZEKA AMBLEMİ & SOHBET KUTUSU -->
+<button id="ai_fab" class="hidden" title="DiyetLover Yapay Zeka Asistanı" onclick="toggleAiChat()">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4L12 2z"/>
+    <path d="M19 3l.8 2.2L22 6l-2.2.8L19 9l-.8-2.2L16 6l2.2-.8L19 3z"/>
+  </svg>
+</button>
+
+<div id="ai_chat_box" class="hidden">
+  <div class="ai-head">
+    <b>✨ DiyetLover AI Asistan</b>
+    <button class="ai-close" onclick="toggleAiChat()">✕</button>
+  </div>
+  <div class="ai-msgs" id="ai_msgs">
+    <div class="ai-msg bot">Merhaba! Bugünkü kalori, makro, su ve kilo verilerine göre sana özel öneriler verebilirim. Ne sormak istersin?</div>
+  </div>
+  <div class="ai-quick">
+    <button type="button" class="ai-qbtn" onclick="askAiQuick('Kalan kalorime göre akşam ne yiyeyim?')">🍽️ Akşam önerisi</button>
+    <button type="button" class="ai-qbtn" onclick="askAiQuick('Bugünkü protein ve makro dengem nasıl?')">💪 Makro analizi</button>
+    <button type="button" class="ai-qbtn" onclick="askAiQuick('Su tüketimim yeterli mi?')">💧 Su durumu</button>
+  </div>
+  <div class="ai-input-row">
+    <input id="ai_inp" placeholder="Sorunu yaz..." onkeydown="if(event.key==='Enter')sendAiMsg()">
+    <button type="button" onclick="sendAiMsg()">Gönder</button>
+  </div>
+</div>
+
+<!-- YÖNETİCİ: ÖĞRENCİ DETAY İNCELEME & NOT MODALI -->
+<div class="modal-backdrop hidden" id="adm_student_modal" onclick="if(event.target===this)closeAdminStudentModal()">
+  <div class="modal-card" style="max-width:740px">
+    <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--panel-border);padding-bottom:10px">
+      <b style="font-size:20px" id="adm_st_title">📋 Öğrenci Form & Beslenme Detayı</b>
+      <button class="del sm" onclick="closeAdminStudentModal()">✕ Kapat</button>
+    </div>
+    <div id="adm_st_body" style="margin-top:12px"></div>
+    <button class="sec" style="margin-top:14px" onclick="closeAdminStudentModal()">Kapat</button>
+  </div>
+</div>
+
+<!-- PROFİL & ÖZET MODALI -->
+<div class="modal-backdrop hidden" id="prof_modal" onclick="if(event.target===this)closeProfileModal()">
+  <div class="modal-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--panel-border);padding-bottom:10px">
+      <b style="font-size:20px">👤 Genel Profil & Özet Bilgiler</b>
+      <button class="del sm" onclick="closeProfileModal()">✕ Kapat</button>
+    </div>
+    <div id="prof_modal_body" style="margin-top:12px"></div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px">
+      <button class="edit" onclick="closeProfileModal();openProfileEdit()">✏️ Ölçüleri & Hedefi Düzenle</button>
+      <button class="sec" onclick="closeProfileModal()">Tamam</button>
+    </div>
+  </div>
+</div>
+
+<!-- TÜM GÜNLER / SERİ GEÇMİŞİ DETAY MODALI -->
+<div class="modal-backdrop hidden" id="flame_modal" onclick="if(event.target===this)closeFlameHistoryModal()">
+  <div class="modal-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--panel-border);padding-bottom:10px">
+      <b style="font-size:20px">📜 Seri Geçmişi & Kayıtlı Tüm Günler</b>
+      <button class="del sm" onclick="closeFlameHistoryModal()">✕ Kapat</button>
+    </div>
+    <div style="font-size:13px;color:var(--text-sub);margin:10px 0">
+      Geçmiş günlerin silinmez; istediğin tarihe tıklayarak o gün girdiğin besinleri ve aldığın kaloriyi doğrudan ekranda açabilirsin.
+    </div>
+    <div id="flame_modal_body" style="margin-top:10px;max-height:400px;overflow-y:auto"></div>
+    <button class="sec" style="margin-top:14px" onclick="closeFlameHistoryModal()">Kapat</button>
+  </div>
+</div>
+
+<!-- HAFTALIK & AYLIK RAPOR / ANALİZ MODALI -->
+<div class="modal-backdrop hidden" id="report_modal" onclick="if(event.target===this)closeWeeklyReportModal()">
+  <div class="modal-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--panel-border);padding-bottom:10px">
+      <b style="font-size:20px">📊 Haftalık & Aylık Beslenme Raporu</b>
+      <button class="del sm" onclick="closeWeeklyReportModal()">✕ Kapat</button>
+    </div>
+    <div class="tabs" style="margin-top:12px">
+      <div id="rep_t1" class="tab active" onclick="renderReportTab('week')">Son 7 Gün (Haftalık)</div>
+      <div id="rep_t2" class="tab" onclick="renderReportTab('month')">Son 30 Gün (Aylık)</div>
+    </div>
+    <div id="report_modal_body" style="margin-top:10px"></div>
+    <button class="sec" style="margin-top:14px" onclick="closeWeeklyReportModal()">Kapat</button>
+  </div>
+</div>
+
+<!-- MOBİL UYUMLU BARKOD OKUMA & OTOMATİK KAYDETME MODALI -->
+<div class="modal-backdrop hidden" id="barcode_modal" onclick="if(event.target===this)closeBarcodeModal()">
+  <div class="modal-card" style="max-width:460px;padding:18px">
+    <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--panel-border);padding-bottom:10px">
+      <b style="font-size:18px">📷 Barkod Tara & Otomatik Kaydet</b>
+      <button class="del sm" onclick="closeBarcodeModal()">✕ Kapat</button>
+    </div>
+
+    <div id="barcode_reader" style="width:100%;margin-top:12px;border-radius:14px;overflow:hidden;background:#000;min-height:220px"></div>
+    <div id="barcode_status" style="margin-top:10px;font-size:13px;font-weight:700;text-align:center;color:var(--text-sub)">
+      Kamerayı ürün barkoduna tut...
+    </div>
+
+    <div class="barcode-manual-row">
+      <input id="barcode_manual" type="tel" inputmode="numeric" placeholder="Barkod numarasını elle gir..." onkeydown="if(event.key==='Enter')submitManualBarcode()">
+      <button type="button" onclick="submitManualBarcode()">Bul & Kaydet</button>
+    </div>
+
+    <div id="barcode_not_found" class="hidden" style="margin-top:12px;padding:12px;border-radius:12px;border:1px solid #f59e0b;background:rgba(245,158,11,0.12)">
+      <div style="font-size:13px;font-weight:800;color:#f59e0b;margin-bottom:6px">
+        Ürün internette bulunamadı. 1 kere kaydet, sonraki okutmalarda direkt gelsin:
+      </div>
+      <input id="bm_name" placeholder="Ürün / Marka Adı" style="margin:4px 0">
+      <div class="row">
+        <input id="bm_cal" type="number" step="any" placeholder="100g Kalori (kcal)" style="margin:4px 0">
+        <input id="bm_p" type="number" step="any" placeholder="Protein (g)" style="margin:4px 0">
+      </div>
+      <div class="row">
+        <input id="bm_c" type="number" step="any" placeholder="Karb (g)" style="margin:4px 0">
+        <input id="bm_f" type="number" step="any" placeholder="Yağ (g)" style="margin:4px 0">
+      </div>
+      <button style="margin-top:8px" onclick="saveManualBarcodeFood()">💾 Bu Barkodla Kaydet ve Seç</button>
+    </div>
+  </div>
+</div>
+
+<script>
 const LOGO_ICON='data:image/webp;base64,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';
 document.querySelectorAll('img.app-logo').forEach(i=>{ i.src = LOGO_ICON; });
 document.getElementById('fav').href = LOGO_ICON;
@@ -850,7 +1512,6 @@ function showSplash(ms){
 }
 function hideSplash(){ splash.classList.add('out'); }
 
-/* Uygulama ilk açıldığında 3 saniye logo, sonra giriş paneli */
 showSplash(3000).then(()=>{
   s1.classList.remove('hidden');
   hideSplash();
@@ -864,6 +1525,7 @@ const imgs=[
 ];
 let idx=0,mode='login',uid=1,uname='',prof=null,allFoods=[],filteredFoods=[],myLogs=[],onlineItems=[],searchTimer=null,activeSearchToken=0,waterMl=0,streakDays=[],flameHistory=[],frequentFoods=[],weightList=[],journeyDay=1,currentActiveDate='',startDate='',streak24State={active:true,expired:false,remaining_sec:86400,streak_count:1};
 let adminToken='', adminStudents=[];
+let html5Qr = null, lastScannedCode = '', barcodeBusy = false;
 
 setInterval(()=>{
   idx=(idx+1)%imgs.length;
@@ -964,1318 +1626,903 @@ function goHome(){
   s2.classList.add('hidden');
   s3.classList.add('hidden');
   s4.classList.add('hidden');
+  ai_fab.classList.add('hidden');
+  ai_chat_box.classList.add('hidden');
   prof_modal.classList.add('hidden');
   flame_modal.classList.add('hidden');
   report_modal.classList.add('hidden');
   adm_student_modal.classList.add('hidden');
-  document.getElementById('back-dash-btn').classList.add('hidden');
+  closeBarcodeModal();
+  save_banner.classList.add('hidden');
+  coach_note_banner.classList.add('hidden');
+  sm('login');
   s1.classList.remove('hidden');
 }
 
-/* --- YÖNETİCİ GİRİŞİ & PANEL --- */
-async function adminLogin(){
-  const pw = adm_pass.value;
-  if(!pw){ e1.innerText = 'Lütfen yönetici şifresini girin.'; return; }
-  const r = await api('/api/admin_login', {password: pw});
-  if(r.err){ e1.innerText = r.err; return; }
-  adminToken = r.token;
-  adm_pass.value = '';
-  e1.innerText = '';
-  const splashDone = showSplash(1500);   // giriş sonrası 1.5 sn logo
-  try{
+function goHomeForUser(username){
+  const target = username;
+  goHome();
+  u.value = target;
+  e1.style.color = '#10b981';
+  e1.innerText = 'Hesabın oluşturuldu! Şimdi şifreni girip giriş yapabilirsin.';
+  setTimeout(()=>{ e1.style.color = '#ef4444'; }, 5000);
+}
+
+window.addEventListener('DOMContentLoaded', () => {
+  setTimeout(() => { u.value = ''; p.value = ''; }, 60);
+});
+
+async function auth(){
+  e1.innerText='';
+  if(!u.value.trim() || !p.value.trim()){
+    e1.innerText='Lütfen kullanıcı adı ve şifre girin.';
+    return;
+  }
+  const enteredName = u.value.trim();
+  const r=await api(mode==='login'?'/api/login':'/api/register',{u:enteredName,p:p.value});
+  if(r.err){ e1.innerText=r.err; return; }
+  if(mode==='reg'){
+    uid=r.uid; uname=enteredName;
     s1.classList.add('hidden');
-    adm_date.value = todayStr();
-    s4.classList.remove('hidden');
-    await loadAdminDashboard();
-  }catch(err){ console.error(err); }
-  await splashDone;
-  hideSplash();
+    back_dash_btn_toggle(false);
+    wt.innerText='Hoş Geldin, '+uname;
+    s2.classList.remove('hidden');
+    return;
+  }
+  const wait = showSplash(1500);
+  uid=r.uid; uname=r.u || enteredName; prof=r.profile;
+  s1.classList.add('hidden');
+  if(!prof){
+    await wait; hideSplash();
+    back_dash_btn_toggle(false);
+    wt.innerText='Hoş Geldin, '+uname;
+    s2.classList.remove('hidden');
+  } else {
+    currentActiveDate = localStorage.getItem('dl_last_date_' + uid) || todayStr();
+    sel_date.value = currentActiveDate;
+    await initDash();
+    await wait; hideSplash();
+  }
+}
+
+async function adminLogin(){
+  e1.innerText = '';
+  const pw = adm_pass.value.trim();
+  if(!pw){ e1.innerText = 'Lütfen yönetici şifresini girin.'; return; }
+  const r = await api('/api/admin_login', { pass: pw });
+  if(r.err){ e1.innerText = r.err; return; }
+  const wait = showSplash(1500);
+  adminToken = r.token;
+  s1.classList.add('hidden');
+  s4.classList.remove('hidden');
+  adm_date.value = todayStr();
+  await loadAdminDashboard();
+  await wait; hideSplash();
 }
 
 function openAdmDatePicker(){
-  try{
-    if(adm_date.showPicker) adm_date.showPicker();
-    else { adm_date.focus(); adm_date.click(); }
-  }catch(e){ adm_date.focus(); }
+  if(adm_date.showPicker){ adm_date.showPicker(); } else { adm_date.focus(); adm_date.click(); }
 }
 
-async function admShiftDay(delta){
-  const base = new Date((adm_date.value || todayStr()) + "T12:00:00");
-  base.setDate(base.getDate() + delta);
-  adm_date.value = base.toISOString().slice(0,10);
-  await loadAdminDashboard();
+function admShiftDay(delta){
+  const cur = adm_date.value || todayStr();
+  const d = new Date(cur + 'T12:00:00');
+  d.setDate(d.getDate() + delta);
+  adm_date.value = d.toISOString().slice(0,10);
+  loadAdminDashboard();
 }
 
 async function loadAdminDashboard(){
+  if(!adminToken) return;
   const dt = adm_date.value || todayStr();
-  adm_date_badge.innerText = `📅 Seçili Tarih: ${formatTrDate(dt)}`;
-  const r = await api('/api/admin_overview', {token: adminToken, dt});
-  if(r.err){ alert(r.err); goHome(); return; }
+  adm_date_badge.innerText = `📅 ${formatTrDate(dt)}`;
+  const r = await api('/api/admin_overview', { token: adminToken, date: dt });
+  if(r.err){ alert(r.err); return; }
   adminStudents = r.students || [];
 
   const totalSt = adminStudents.length;
-  const activeToday = adminStudents.filter(s => s.cal_taken > 0 || s.water_ml > 0).length;
-  const targetHit = adminStudents.filter(s => s.flame_today).length;
-  const avgCal = activeToday
-    ? Math.round(adminStudents.filter(s => s.cal_taken > 0).reduce((a,b)=>a+b.cal_taken, 0) / Math.max(1, adminStudents.filter(s => s.cal_taken > 0).length))
-    : 0;
+  const activeSt = adminStudents.filter(s => s.cal_taken > 0).length;
+  const okSt = adminStudents.filter(s => s.flame_ok).length;
+  const avgCal = activeSt ? Math.round(adminStudents.filter(s=>s.cal_taken>0).reduce((a,b)=>a+b.cal_taken,0)/activeSt) : 0;
 
   adm_kpis.innerHTML = `
-    <div class="adm-kpi"><span>TOPLAM ÖĞRENCİ</span><b style="color:#f59e0b">${totalSt} Kişi</b></div>
-    <div class="adm-kpi"><span>BUGÜN KAYIT GİREN</span><b style="color:#38bdf8">${activeToday} / ${totalSt}</b></div>
-    <div class="adm-kpi"><span>HEDEFİNİ TUTTURAN</span><b style="color:#10b981">🔥 ${targetHit} Öğrenci</b></div>
-    <div class="adm-kpi"><span>ORT. ALINAN KALORİ</span><b style="color:#a855f7">${avgCal} kcal</b></div>
+    <div class="adm-kpi" style="border-bottom:4px solid #f59e0b"><span>TOPLAM ÖĞRENCİ</span><b style="color:#f59e0b">${totalSt}</b></div>
+    <div class="adm-kpi" style="border-bottom:4px solid #3b82f6"><span>BUGÜN BESİN GİREN</span><b style="color:#3b82f6">${activeSt} / ${totalSt}</b></div>
+    <div class="adm-kpi" style="border-bottom:4px solid #10b981"><span>HEDEFİ TUTTURAN</span><b style="color:#10b981">${okSt} Öğrenci</b></div>
+    <div class="adm-kpi" style="border-bottom:4px solid #38bdf8"><span>ORTALAMA KALORİ</span><b style="color:#38bdf8">${avgCal} kcal</b></div>
   `;
   renderAdminTable();
 }
 
 function renderAdminTable(){
   const q = normTr(adm_search.value);
-  const stFilter = adm_filter_status.value;
-
-  const list = adminStudents.filter(s => {
-    const matchText = !q || normTr(s.username).includes(q) || normTr(s.prof || '').includes(q);
+  const f = adm_filter_status.value;
+  const rows = adminStudents.filter(s => {
+    const matchText = !q || normTr(s.username).includes(q) || normTr(s.program).includes(q);
     if(!matchText) return false;
-    if(stFilter === 'active') return (s.cal_taken > 0 || s.water_ml > 0);
-    if(stFilter === 'target_ok') return s.flame_today;
-    if(stFilter === 'empty') return (s.cal_taken === 0 && s.water_ml === 0);
+    if(f === 'active') return s.cal_taken > 0;
+    if(f === 'target_ok') return s.flame_ok;
+    if(f === 'empty') return s.cal_taken === 0;
     return true;
   });
 
-  if(!list.length){
-    adm_tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:22px">Kriterlere uygun öğrenci bulunamadı.</td></tr>`;
+  if(!rows.length){
+    adm_tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:22px">Bu filtreye uygun öğrenci bulunamadı.</td></tr>`;
     return;
   }
 
-  adm_tbody.innerHTML = list.map(s => {
-    const goalTr = s.goal === 'lose' ? 'Kilo Verme' : (s.goal === 'gain' ? 'Kilo Alma' : (s.goal === 'maintain' ? 'Kilo Koruma' : 'Profil Eksik'));
-    const curW = s.current_weight ? `${s.current_weight} kg` : '--';
-    let diffBadge = '';
-    if(s.weight_diff !== null && s.weight_diff !== undefined){
-      const sign = s.weight_diff > 0 ? '+' : '';
-      const col = s.weight_diff <= 0 ? '#10b981' : '#f97316';
-      diffBadge = `<div style="font-size:12px;font-weight:800;color:${col}">(${sign}${s.weight_diff} kg)</div>`;
-    }
-    const targetCal = s.cal_target || 0;
-    const takenCal = Math.round(s.cal_taken || 0);
-    const pct = targetCal > 0 ? Math.min(100, Math.round((takenCal / targetCal) * 100)) : 0;
+  adm_tbody.innerHTML = rows.map(s => {
+    const gTxt = s.goal==='lose'?'Kilo Verme':(s.goal==='gain'?'Kilo Alma':'Kilo Koruma');
+    const diff = +(s.cur_weight - s.start_weight).toFixed(1);
+    const diffTxt = diff === 0 ? 'Değişim yok' : (diff > 0 ? `+${diff} kg` : `${diff} kg`);
+    const diffClr = diff === 0 ? 'var(--text-muted)' : (diff < 0 ? '#10b981' : '#f97316');
 
-    let statusPill = `<span class="pill-status pill-empty">⚪ Giriş Yok</span>`;
-    if(s.flame_today){
-      statusPill = `<span class="pill-status pill-ok">🔥 Hedef Tamam</span>`;
-    } else if(targetCal > 0 && takenCal > targetCal + 250){
-      statusPill = `<span class="pill-status pill-over">⚠️ Hedef Aşıldı</span>`;
-    } else if(takenCal > 0 || s.water_ml > 0){
-      statusPill = `<span class="pill-status pill-low">⏳ Devam Ediyor (%${pct})</span>`;
+    const pct = s.cal_target > 0 ? Math.min(100, Math.round((s.cal_taken / s.cal_target) * 100)) : 0;
+    let statusBadge = `<span class="pill-status pill-empty">Henüz Giriş Yok</span>`;
+    if(s.cal_taken > 0){
+      if(s.flame_ok) statusBadge = `<span class="pill-status pill-ok">🔥 Hedefte (%${pct})</span>`;
+      else if(s.cal_taken > s.cal_target + 250) statusBadge = `<span class="pill-status pill-over">⚠️ Hedef Aşıldı</span>`;
+      else statusBadge = `<span class="pill-status pill-low">Devam Ediyor (%${pct})</span>`;
     }
 
-    return `<tr>
-      <td>
-        <b style="font-size:15px">${s.username}</b>
-        <div style="font-size:12px;color:var(--text-muted)">Boy: ${s.h || '-'} cm • Yaş: ${s.age || '-'}</div>
-      </td>
-      <td>
-        <b>${s.prof || 'Belirtilmedi'}</b>
-        <div style="font-size:12px;color:var(--text-sub)">${goalTr}</div>
-      </td>
-      <td>
-        <b style="font-size:16px;color:#10b981">${curW}</b>
-        ${diffBadge}
-      </td>
-      <td>
-        <b style="font-size:15px;color:#38bdf8">${takenCal}</b> / <span>${targetCal} kcal</span>
-        <div style="width:110px;height:6px;background:var(--inp-bg);border-radius:4px;margin-top:4px;overflow:hidden">
-          <div style="width:${pct}%;height:100%;background:${takenCal > targetCal + 250 ? '#ef4444' : '#10b981'}"></div>
-        </div>
-      </td>
-      <td style="font-size:13px">
-        <span style="color:#3b82f6;font-weight:700">P: ${Math.round(s.p_taken)}g</span> •
-        <span style="color:#f97316;font-weight:700">K: ${Math.round(s.c_taken)}g</span> •
-        <span style="color:#eab308;font-weight:700">Y: ${Math.round(s.f_taken)}g</span>
-      </td>
-      <td><b style="color:#0284c7">${s.water_ml} ml</b></td>
-      <td>${statusPill}</td>
-      <td><button class="adm-btn sm" onclick="openAdminStudentDetail(${s.id})">📋 Detay & Not</button></td>
-    </tr>`;
+    const streakTag = s.streak_expired
+      ? `<div style="font-size:11px;color:#ef4444;font-weight:700">💔 Seri Sona Erdi (24s)</div>`
+      : `<div style="font-size:11px;color:#f97316;font-weight:700">🔥 ${s.streak_count || 1}. Gün Seri</div>`;
+
+    return `
+      <tr>
+        <td>
+          <div style="font-weight:900;font-size:15px">${s.username}</div>
+          <div style="font-size:11px;color:var(--text-muted)">Kayıt: ${formatTrDate(s.start_date)} • ${s.meal_count} Öğün</div>
+          ${streakTag}
+        </td>
+        <td>
+          <div style="font-weight:700">${s.program}</div>
+          <div style="font-size:12px;color:var(--text-sub)">${gTxt}</div>
+        </td>
+        <td>
+          <b style="font-size:16px;color:#10b981">${s.cur_weight} kg</b>
+          <div style="font-size:11px;color:${diffClr};font-weight:700">Başlangıç: ${s.start_weight} kg (${diffTxt})</div>
+        </td>
+        <td>
+          <div style="font-weight:900;font-size:15px;color:#3b82f6">${Math.round(s.cal_taken)} <span style="font-size:12px;color:var(--text-muted)">/ ${Math.round(s.cal_target)} kcal</span></div>
+          <div style="width:120px;height:6px;background:var(--sub-bg);border-radius:5px;overflow:hidden;margin-top:4px">
+            <div style="width:${pct}%;height:100%;background:${s.cal_taken > s.cal_target+250 ? '#ef4444' : '#10b981'}"></div>
+          </div>
+        </td>
+        <td style="font-size:13px;white-space:nowrap">
+          <span style="color:#3b82f6;font-weight:800">P: ${s.p}g</span> •
+          <span style="color:#f97316;font-weight:800">K: ${s.c}g</span> •
+          <span style="color:#eab308;font-weight:800">Y: ${s.f}g</span>
+        </td>
+        <td>
+          <b style="color:#38bdf8">${s.water_ml} ml</b>
+          <div style="font-size:11px;color:var(--text-muted)">Hedef: ${s.water_goal} ml</div>
+        </td>
+        <td>${statusBadge}</td>
+        <td>
+          <div style="display:flex;gap:5px">
+            <button class="adm-btn sm" onclick="inspectStudent(${s.id})">📋 Detay & Not</button>
+            <button class="del sm" title="Öğrenciyi Sil" onclick="deleteStudent(${s.id},'${s.username.replace(/'/g,"\\'")}')">🗑️</button>
+          </div>
+        </td>
+      </tr>`;
   }).join('');
 }
 
-function openAdminStudentDetail(studentId){
-  const s = adminStudents.find(x => x.id === studentId);
-  if(!s) return;
+async function deleteStudent(stUid, stName){
+  if(!confirm(`"${stName}" adlı öğrenciyi ve tüm verilerini kalıcı olarak silmek istediğine emin misin?`)) return;
+  const r = await api('/api/admin_delete_user', { token: adminToken, uid: stUid });
+  if(r.err){ alert(r.err); return; }
+  await loadAdminDashboard();
+}
+
+async function inspectStudent(stUid){
   const dt = adm_date.value || todayStr();
-  adm_st_title.innerText = `📋 ${s.username} — ${formatTrDate(dt)} Form & Öğün Detayı`;
+  const r = await api('/api/admin_student_detail', { token: adminToken, uid: stUid, date: dt });
+  if(r.err){ alert(r.err); return; }
+  const s = r.student;
+  adm_st_title.innerText = `📋 ${s.username} — ${formatTrDate(dt)} Detayı`;
 
-  const mealsHtml = (s.meals && s.meals.length)
-    ? s.meals.map(m => `
-        <div class="mitem" style="padding:8px 10px;background:var(--panel-bg);border-radius:9px;margin-bottom:6px;border:1px solid var(--panel-border)">
-          <div>
-            <span class="badge">${m.mtype}</span>
-            <b style="margin-left:6px">${m.name}</b> <span style="color:#10b981">(${m.g}g)</span>
-          </div>
-          <div style="font-size:13px;font-weight:700;color:#38bdf8">${Math.round(m.cal)} kcal <span style="color:var(--text-muted);font-weight:500">(P:${m.p}g K:${m.c}g Y:${m.f}g)</span></div>
+  const mealsHtml = (r.meals && r.meals.length)
+    ? r.meals.map(m => `
+        <div class="mitem">
+          <div><b>[${m.meal}] ${m.name}</b> <span style="color:var(--text-muted);font-size:12px">(${m.unit_txt})</span></div>
+          <div><b style="color:#10b981">${Math.round(m.cal)} kcal</b> <span style="font-size:12px;color:var(--text-sub)">P:${Math.round(m.p)} K:${Math.round(m.c)} Y:${Math.round(m.f)}</span></div>
         </div>`).join('')
-    : `<div style="color:var(--text-muted);padding:12px;text-align:center">Bu tarihte henüz öğün kaydı girilmemiş.</div>`;
+    : `<div style="color:var(--text-muted);text-align:center;padding:12px">Bu tarihte henüz besin girişi yapılmamış.</div>`;
 
-  const weightHtml = (s.weight_history && s.weight_history.length)
-    ? s.weight_history.map(w => `<div class="wrow"><span>📅 ${formatTrDate(w.dt)}</span><b>${w.w} kg</b></div>`).join('')
-    : `<div style="color:var(--text-muted);padding:8px">Kilo geçmişi bulunmuyor.</div>`;
+  const weightsHtml = (r.weights && r.weights.length)
+    ? r.weights.slice(0,8).map(w => `<div class="wrow"><span>📅 ${formatTrDate(w.dt)}</span><b style="color:#10b981">${w.w} kg</b></div>`).join('')
+    : `<div style="color:var(--text-muted);font-size:13px">Kilo kaydı yok.</div>`;
 
   adm_st_body.innerHTML = `
     <div class="pstat-grid">
-      <div class="pstat"><span>GÜNCEL KİLO</span><b style="color:#10b981">${s.current_weight || '--'} kg</b></div>
-      <div class="pstat"><span>ALINAN / HEDEF KALORİ</span><b style="color:#38bdf8">${Math.round(s.cal_taken)} / ${s.cal_target || 0} kcal</b></div>
-      <div class="pstat"><span>SU & TOPLAM ALEV</span><b style="color:#f97316">${s.water_ml} ml • 🔥 ${s.total_flames} Gün</b></div>
+      <div class="pstat"><span>GÜNCEL KİLO</span><b style="color:#10b981">${s.cur_weight} kg</b></div>
+      <div class="pstat"><span>ALINAN / HEDEF</span><b style="color:#3b82f6">${Math.round(r.cal_taken)} / ${Math.round(s.cal_target)}</b></div>
+      <div class="pstat"><span>SU TÜKETİMİ</span><b style="color:#38bdf8">${r.water_ml} ml</b></div>
     </div>
-    <div style="background:rgba(245,158,11,0.1);border:1px solid #f59e0b;border-radius:12px;padding:12px;margin:10px 0">
-      <b style="font-size:14px;color:#f59e0b;display:block;margin-bottom:6px">📌 Öğrenciye Yönetici / Koç Notu Bırak:</b>
-      <textarea id="adm_coach_note_inp" rows="2" placeholder="Örn: Su tüketimini artır, protein hedefin harika!" style="margin:0 0 8px">${s.coach_note || ''}</textarea>
-      <button class="adm-btn sm" onclick="saveCoachNote(${s.id})">Notu Kaydet ve Öğrenciye Gönder</button>
+    <div style="background:rgba(245,158,11,0.12);border:1px solid #f59e0b;border-radius:12px;padding:12px;margin:10px 0">
+      <b style="color:#f59e0b;font-size:13px">📌 Öğrenciye Koç Notu Bırak (Öğrenci panelinde görünür):</b>
+      <textarea id="coach_note_inp" rows="2" placeholder="Örn: Bu hafta su tüketimini biraz artır, proteinin harika gidiyor!" style="margin:6px 0 8px">${r.coach_note || ''}</textarea>
+      <button class="adm-btn sm" onclick="saveCoachNote(${s.id})">💾 Notu Kaydet</button>
     </div>
-    <div style="display:grid;grid-template-columns:1.5fr 1fr;gap:14px;margin-top:10px">
-      <div>
-        <b style="display:block;margin-bottom:8px;font-size:15px">🍽️ Seçili Gündeki Öğünleri (${formatTrDate(dt)})</b>
-        <div style="max-height:240px;overflow-y:auto">${mealsHtml}</div>
-      </div>
-      <div>
-        <b style="display:block;margin-bottom:8px;font-size:15px">⚖️ Kilo Değişim Geçmişi</b>
-        <div style="background:var(--panel-bg);border:1px solid var(--panel-border);border-radius:12px;padding:8px;max-height:240px;overflow-y:auto">${weightHtml}</div>
-      </div>
-    </div>`;
+    <h3 style="margin:12px 0 6px;font-size:15px">🍽️ ${formatTrDate(dt)} Tarihinde Yediği Besinler</h3>
+    <div style="background:var(--panel-bg);border:1px solid var(--panel-border);border-radius:12px;padding:8px 12px">${mealsHtml}</div>
+    <h3 style="margin:14px 0 6px;font-size:15px">⚖️ Son Kilo Geçmişi</h3>
+    <div style="background:var(--panel-bg);border:1px solid var(--panel-border);border-radius:12px;padding:8px 12px">${weightsHtml}</div>
+  `;
   adm_student_modal.classList.remove('hidden');
 }
 
-async function saveCoachNote(studentId){
-  const txt = document.getElementById('adm_coach_note_inp').value.trim();
-  const r = await api('/api/admin_note', {token: adminToken, student_id: studentId, note: txt});
+async function saveCoachNote(stUid){
+  const note = coach_note_inp.value.trim();
+  const r = await api('/api/admin_set_note', { token: adminToken, uid: stUid, note });
   if(r.ok){
-    const s = adminStudents.find(x => x.id === studentId);
-    if(s) s.coach_note = txt;
-    alert('Not başarıyla kaydedildi! Öğrenci panelinde görüntülenecektir.');
+    alert('Koç notu öğrenciye kaydedildi!');
   }
 }
 
-function closeAdminStudentModal(){
-  adm_student_modal.classList.add('hidden');
+function closeAdminStudentModal(){ adm_student_modal.classList.add('hidden'); }
+
+function downloadCsv(filename, rows){
+  const csv = rows.map(r => r.map(v => `"${String(v ?? '').replace(/"/g,'""')}"`).join(';')).join('\n');
+  const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
 }
 
 function exportAdminReport(){
   const dt = adm_date.value || todayStr();
-  let csv = "Tarih;Ogrenci;Brans;Hedef;Guncel Kilo (kg);Alinan Kalori;Hedef Kalori;Protein (g);Karb (g);Yag (g);Su (ml);Toplam Alev\\n";
-  for(const s of adminStudents){
-    csv += `${dt};${s.username};${s.prof||''};${s.goal||''};${s.current_weight||''};${Math.round(s.cal_taken)};${s.cal_target};${Math.round(s.p_taken)};${Math.round(s.c_taken)};${Math.round(s.f_taken)};${s.water_ml};${s.total_flames}\\n`;
-  }
-  downloadFile(`diyetlover_rapor_${dt}.csv`, "\\uFEFF" + csv, "text/csv;charset=utf-8");
+  const header = ['Öğrenci','Branş','Hedef','Güncel Kilo (kg)','Başlangıç Kilo (kg)','Alınan Kalori','Hedef Kalori','Protein (g)','Karb (g)','Yağ (g)','Su (ml)','Seri Gün'];
+  const rows = adminStudents.map(s => [
+    s.username, s.program, s.goal, s.cur_weight, s.start_weight,
+    Math.round(s.cal_taken), Math.round(s.cal_target), s.p, s.c, s.f, s.water_ml, s.streak_count
+  ]);
+  downloadCsv(`DiyetLover_Yonetici_Raporu_${dt}.csv`, [header, ...rows]);
 }
 
 function downloadBackup(){
-  window.location.href = `/api/admin_backup?token=${encodeURIComponent(adminToken)}`;
+  window.open('/api/admin_backup?token=' + encodeURIComponent(adminToken), '_blank');
 }
 
-function downloadFile(filename, content, mime){
-  const blob = new Blob([content], {type: mime});
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url; a.download = filename;
-  document.body.appendChild(a); a.click();
-  document.body.removeChild(a); URL.revokeObjectURL(url);
+async function exportStudentReport(){
+  const r = await api('/api/weekly_report', { uid, mode: 'month' });
+  const header = ['Tarih','Kalori (kcal)','Protein (g)','Karb (g)','Yağ (g)','Su (ml)','Öğün Sayısı'];
+  const rows = (r.days || []).map(d => [d.dt, Math.round(d.cal), d.p, d.c, d.f, d.water_ml, d.meal_count]);
+  downloadCsv(`DiyetLover_${uname}_Besin_Raporu.csv`, [header, ...rows]);
 }
 
-/* --- ÖĞRENCİ PANELİ --- */
-function updateUserHeaderBadges(stageLabel="1. Gün • Başlangıç"){
-  if(!prof) return;
-  const goalTr = prof.gl === 'lose' ? 'Kilo Verme' : (prof.gl === 'gain' ? 'Kilo Alma' : 'Kilo Koruma');
-  const cleanName = uname ? (uname.charAt(0).toUpperCase() + uname.slice(1)) : 'Sporcu';
-  u_avatar.innerText = cleanName.slice(0, 2);
-  du.innerText = cleanName;
-  dm_chips.innerHTML = `
-    <span class="uchip sport">🏋️ ${prof.pr}</span>
-    <span class="uchip goal">🎯 ${goalTr}</span>
-    <span class="uchip stage">🏆 ${stageLabel}</span>
-  `;
+function back_dash_btn_toggle(show){
+  document.getElementById('back-dash-btn').classList.toggle('hidden', !show);
 }
 
 function openProfileEdit(){
+  w.value = prof.w; h.value = prof.h; a.value = prof.a;
+  g.value = prof.g; act.value = prof.act; pr.value = prof.pr; gl.value = prof.gl;
+  wt.innerText = 'Ölçü ve Hedeflerini Güncelle';
+  back_dash_btn_toggle(true);
   s3.classList.add('hidden');
-  document.getElementById('back-dash-btn').classList.remove('hidden');
-  if(prof){
-    if(prof.w) w.value = prof.w;
-    if(prof.h) h.value = prof.h;
-    if(prof.a) a.value = prof.a;
-  }
   s2.classList.remove('hidden');
 }
 
-function openProfileModal(){
-  const curW = weightList.length ? weightList[0].w : (prof.w || 0);
-  const hM = (prof.h || 175) / 100.0;
-  const bmi = curW ? (curW / (hM * hM)).toFixed(1) : '--';
-  let bmiCat = 'Normal';
-  if(bmi !== '--'){
-    const bVal = parseFloat(bmi);
-    bmiCat = bVal < 18.5 ? 'Zayıf' : (bVal < 25 ? 'İdeal / Fit' : (bVal < 30 ? 'Fazla Kilolu' : 'Yüksek'));
+async function save(){
+  e2.innerText='';
+  if(!w.value || !h.value || !a.value){
+    e2.innerText='Lütfen kilo, boy ve yaş alanlarını doldurun.';
+    return;
   }
-  const goalTr = prof.gl === 'lose' ? 'Kilo Verme' : (prof.gl === 'gain' ? 'Kilo Alma' : 'Kilo Koruma');
-  const totalFlames = flameHistory.filter(x => x.lit).length;
-
-  prof_modal_body.innerHTML = `
-    <div style="display:flex;align-items:center;gap:12px;background:var(--panel-bg);padding:14px;border-radius:14px;border:1px solid var(--panel-border)">
-      <div style="font-size:38px">🏅</div>
-      <div>
-        <div style="font-size:19px;font-weight:900">${uname}</div>
-        <div style="font-size:13px;color:var(--text-sub)">Branş: <b>${prof.pr}</b> • Hedef: <b>${goalTr}</b></div>
-      </div>
-    </div>
-    <div class="pstat-grid">
-      <div class="pstat"><span>GÜNCEL KİLO</span><b style="color:#10b981">${curW} kg</b></div>
-      <div class="pstat"><span>BOY / YAŞ</span><b>${prof.h || '-'} cm / ${prof.a || '-'}</b></div>
-      <div class="pstat"><span>VKİ (BMI)</span><b style="color:#3b82f6">${bmi} (${bmiCat})</b></div>
-      <div class="pstat"><span>BAZAL METABOLİZMA</span><b>${prof.bmr} kcal</b></div>
-      <div class="pstat"><span>GÜNLÜK KALORİ</span><b style="color:#f59e0b">${prof.cal} kcal</b></div>
-      <div class="pstat"><span>TOPLAM ALEV</span><b style="color:#f97316">🔥 ${totalFlames} Gün</b></div>
-    </div>
-    <div style="background:var(--panel-bg);border:1px solid var(--panel-border);border-radius:12px;padding:12px;font-size:13px">
-      <b style="display:block;margin-bottom:6px">📌 Genel Beslenme & Su Özeti</b>
-      <span style="color:var(--text-sub)">Günlük su hedefin <b>${Math.round(curW*33)} ml</b>, günlük protein hedefin <b>${Math.round(prof.cal*0.25/4)}g</b> olarak hesaplanmıştır. Tüm günlerin ayrı ayrı kayıt altında tutulur.</span>
-    </div>`;
-  prof_modal.classList.remove('hidden');
-}
-
-function closeProfileModal(){ prof_modal.classList.add('hidden'); }
-
-function openWeeklyReportModal(){
-  renderReportTab('week');
-  report_modal.classList.remove('hidden');
-}
-
-function renderReportTab(period){
-  rep_t1.classList.toggle('active', period === 'week');
-  rep_t2.classList.toggle('active', period === 'month');
-  const target = prof.cal || 2000;
-  const maxDays = period === 'week' ? 7 : 30;
-  const sourceList = period === 'week' ? streakDays : flameHistory.slice(0, 30);
-  const activeDays = sourceList.filter(d => d.cal > 0 || d.ml > 0);
-  const count = activeDays.length || 1;
-  const avgCal = Math.round(activeDays.reduce((a,b)=>a+b.cal, 0) / count);
-  const avgP = Math.round(activeDays.reduce((a,b)=>a+(b.p||0), 0) / count);
-  const avgMl = Math.round(activeDays.reduce((a,b)=>a+(b.ml||0), 0) / count);
-  const litDays = sourceList.filter(d => d.lit).length;
-  const scorePct = Math.round((litDays / maxDays) * 100);
-
-  const maxBar = Math.max(target, ...activeDays.map(d=>d.cal), 1);
-  const barsHtml = sourceList.length ? `<div class="mini-bars">${sourceList.slice().reverse().map(d=>{
-    const hPct = Math.min(100, Math.round((d.cal / maxBar) * 100));
-    return `<div class="mbar ${d.lit?'lit':(d.over?'over':'')}" style="height:${Math.max(4,hPct)}%" title="${formatTrDate(d.dt)}: ${Math.round(d.cal)} kcal"></div>`;
-  }).join('')}</div>` : '';
-
-  let advice = "Henüz bu dönem için veri girilmedi. Besinlerini girdikçe ortalamaların ve grafiğin burada oluşacak.";
-  if(activeDays.length){
-    if(avgCal < target * 0.80) advice = "Bu dönemde günlük kalori ortalaman hedefinin altında kaldı; kas kaybını önlemek için öğünlerine sağlıklı karbonhidrat ve protein ekleyebilirsin.";
-    else if(avgCal > target + 250) advice = "Bu dönemde kalori ortalaman hedefinin üzerinde seyrediyor; porsiyon gramajlarını biraz dengeleyerek hedefine yaklaşabilirsin.";
-    else advice = "Harika gidiyorsun! Kalori ortalaman hedef aralığında, bu istikrarı koru.";
-  }
-
-  report_modal_body.innerHTML = `
-    <div class="pstat-grid">
-      <div class="pstat"><span>ORT. GÜNLÜK KALORİ</span><b style="color:#38bdf8">${avgCal} kcal</b></div>
-      <div class="pstat"><span>ORT. PROTEİN</span><b style="color:#3b82f6">${avgP} g</b></div>
-      <div class="pstat"><span>ORT. SU TÜKETİMİ</span><b style="color:#0284c7">${avgMl} ml</b></div>
-      <div class="pstat"><span>KAYITLI GÜN</span><b>${activeDays.length} / ${maxDays} Gün</b></div>
-      <div class="pstat"><span>ALEV KAZANILAN</span><b style="color:#f97316">🔥 ${litDays} Gün</b></div>
-      <div class="pstat"><span>BAŞARI ORANI</span><b style="color:#10b981">%${scorePct}</b></div>
-    </div>
-    ${barsHtml}
-    <div style="background:var(--panel-bg);border:1px solid #10b981;border-radius:12px;padding:13px;font-size:13px;line-height:1.5">
-      <b style="display:block;margin-bottom:4px;color:#10b981">💡 ${period==='week'?'Haftalık':'Aylık'} Değerlendirme</b>
-      <span style="color:var(--text-sub)">${advice}</span>
-    </div>`;
-}
-
-function closeWeeklyReportModal(){ report_modal.classList.add('hidden'); }
-
-function exportStudentReport(){
-  let csv = "Tarih;Kalori (kcal);Protein (g);Karb (g);Yag (g);Su (ml);Durum;Besinler\\n";
-  for(const h of flameHistory){
-    const st = h.lit ? "Alev" : (h.over ? "Asildi" : "Kayitli");
-    csv += `${h.dt};${Math.round(h.cal)};${Math.round(h.p)};${Math.round(h.c)};${Math.round(h.f)};${h.ml};${st};"${(h.foods||[]).join(', ')}"\\n`;
-  }
-  downloadFile(`diyetlover_${uname}_gecmis.csv`, "\\uFEFF" + csv, "text/csv;charset=utf-8");
-}
-
-function openFlameHistoryModal(){
-  const target = prof.cal || 2000;
-  if(!flameHistory.length){
-    flame_modal_body.innerHTML = '<div style="text-align:center;color:var(--text-muted);padding:18px">Henüz hiçbir tarihte besin kaydı girilmedi.</div>';
+  const r=await api('/api/prof',{uid,w:+w.value,h:+h.value,a:+a.value,g:g.value,act:+act.value,pr:pr.value,gl:gl.value});
+  if(r.err){ e2.innerText=r.err; return; }
+  const isFirstReg = !prof;
+  prof=r.profile;
+  s2.classList.add('hidden');
+  if(isFirstReg){
+    goHomeForUser(uname);
   } else {
-    flame_modal_body.innerHTML = flameHistory.map(item => {
-      const statusHtml = item.lit
-        ? `<span style="color:#f97316;font-weight:800">🔥 Alev Kazanıldı</span>`
-        : (item.over
-            ? `<span style="color:#ef4444;font-weight:700">⚠️ Hedef Aşıldı</span>`
-            : `<span style="color:#10b981;font-weight:700">✅ Kayıtlı Gün</span>`);
-      const foodNames = (item.foods && item.foods.length)
-        ? item.foods.map(fn => `• ${fn}`).join('  ')
-        : '<i>Sadece su kaydı girildi</i>';
-      return `<div class="hist-row ${item.lit?'lit':''}">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-          <div>
-            <b style="font-size:15px">📅 ${formatTrDate(item.dt)}</b> • ${statusHtml}
-            <div style="font-size:13px;color:var(--text-main);margin-top:3px">
-              Alınan Kalori: <b style="color:#38bdf8">${Math.round(item.cal)} / ${target} kcal</b> • P: ${Math.round(item.p)}g • K: ${Math.round(item.c)}g • Y: ${Math.round(item.f)}g • Su: ${item.ml}ml
-            </div>
-          </div>
-          <button class="sm" style="white-space:nowrap" onclick="closeFlameHistoryModal();sel_date.value='${item.dt}';onDateChange()">O Güne Dön →</button>
-        </div>
-        <div class="hist-foods"><b>Girilen Besinler:</b> ${foodNames}</div>
-      </div>`;
-    }).join('');
-  }
-  flame_modal.classList.remove('hidden');
-}
-
-function closeFlameHistoryModal(){ flame_modal.classList.add('hidden'); }
-
-function toggleOnlinePanel(){
-  nfb.classList.toggle('hidden');
-  if(!nfb.classList.contains('hidden')){
-    oq.value = ''; ores.innerHTML = ''; oq.focus();
+    currentActiveDate = sel_date.value || todayStr();
+    await initDash();
   }
 }
 
-async function auth(){
-  const r=await api('/api/'+mode,{u:u.value,p:p.value});
-  if(r.err){e1.innerText=r.err;return}
-  uid=r.id; uname=r.u;
-  if(r.streak24) streak24State = r.streak24;
-  const splashDone = showSplash(1500);   // giriş sonrası 1.5 sn logo
-  try{
-    s1.classList.add('hidden');
-    if(r.prof){
-      await show(r.prof);
-    } else {
-      wt.innerText = 'Hoş geldin ' + uname;
-      document.getElementById('back-dash-btn').classList.add('hidden');
-      s2.classList.remove('hidden');
-    }
-  }catch(err){ console.error(err); }
-  await splashDone;
-  hideSplash();
-}
-async function save(){const r=await api('/api/prof',{id:uid,w:w.value,h:h.value,a:a.value,g:g.value,act:act.value,pr:pr.value,gl:gl.value});if(r.err){e2.innerText=r.err;return}s2.classList.add('hidden');show(r.prof);}
-
-async function show(p){
-  prof=p;
-  const goalTr = p.gl === 'lose' ? 'Kilo Verme' : (p.gl === 'gain' ? 'Kilo Alma' : 'Kilo Koruma');
-  updateUserHeaderBadges("1. Gün • Başlangıç");
-  goal_label_short.innerText = goalTr;
-  rb.innerText=p.bmr;
-  rc.innerText=p.cal+' kcal';
-  const wGoal = p.w ? Math.round(p.w * 33) : 2500;
-  w_goal.innerText = wGoal;
-  const initDt = todayStr();
-  sel_date.value = initDt;
-  currentActiveDate = initDt;
-  startDate = initDt;
+async function initDash(){
   s3.classList.remove('hidden');
-  update24hBadge();
+  ai_fab.classList.remove('hidden');
+  const gTxt = prof.gl==='lose'?'Kilo Verme':(prof.gl==='gain'?'Kilo Alma':'Kilo Koruma');
+  du.innerText = uname;
+  u_avatar.innerText = (uname || 'U').slice(0,2);
+  goal_label_short.innerText = gTxt;
+  rc.innerText = prof.cal + ' kcal';
+  rb.innerText = prof.bmr;
+  w_goal.innerText = Math.round(prof.w * 35);
+  dm_chips.innerHTML = `<span class="uchip sport">🏅 ${prof.pr}</span><span class="uchip goal">🎯 ${gTxt}</span><span class="uchip stage" id="chip_stage">✨ Başlangıç</span>`;
   await loadFoods();
-  await loadDayData();
-  await loadWeights();
+  await loadLogs();
 }
 
-function openDatePicker(){
-  try{
-    if(sel_date.showPicker) sel_date.showPicker();
-    else { sel_date.focus(); sel_date.click(); }
-  }catch(e){ sel_date.focus(); }
+function getEvoStageInfo(dayNum){
+  if(dayNum >= 90) return {idx:4, title:'90. Gün • Zirve Form'};
+  if(dayNum >= 60) return {idx:3, title:'60. Gün • Atletik Form'};
+  if(dayNum >= 30) return {idx:2, title:'30. Gün • Fit Başlangıç'};
+  if(dayNum >= 14) return {idx:1, title:'14. Gün • Toparlanma'};
+  return {idx:0, title:`${dayNum}. Gün • Başlangıç`};
 }
 
-async function syncDayToServer(dtToSave){
-  if(!dtToSave || !uid) return;
-  const itemsPayload = myLogs.map(it => ({
-    id: it.id, fname: it.name, cal100: it.cal100, p100: it.p100,
-    c100: it.c100, f100: it.f100, s100: it.s100, mtype: it.mtype, g: it.g
-  }));
-  const res = await api('/api/day_save', { uid, dt: dtToSave, ml: waterMl, items: itemsPayload });
-  if(res && res.streak24){ streak24State = res.streak24; update24hBadge(); }
-  const pendingW = parseFloat(new_w.value);
-  if(!isNaN(pendingW) && pendingW > 20 && pendingW <= 350){
-    await api('/api/weight_add',{uid, w: pendingW, dt: dtToSave});
-    new_w.value = '';
-  }
-}
-
-async function saveDayExplicit(){
-  const dt = sel_date.value || todayStr();
-  await syncDayToServer(dt);
-  await loadDayData();
-  const totalCal = Math.round(myLogs.reduce((a,b)=>a+b.cal, 0));
-  save_banner_txt.innerText = `✅ ${formatTrDate(dt)} verileri (${myLogs.length} besin, ${totalCal} kcal, ${waterMl} ml su) kaydedildi!`;
-  save_banner.classList.remove('hidden');
-}
-
-async function onDateChange(){
-  const nextDt = sel_date.value || todayStr();
-  if(currentActiveDate && currentActiveDate !== nextDt) await syncDayToServer(currentActiveDate);
-  myLogs = []; waterMl = 0;
-  save_banner.classList.add('hidden');
-  streak_pop.classList.add('hidden');
-  renderAll(); renderWater();
-  currentActiveDate = nextDt;
-  await loadDayData(); await loadWeights();
-}
-
-async function goPrevDay(){
-  const base = new Date((sel_date.value || todayStr()) + "T12:00:00");
-  base.setDate(base.getDate() - 1);
-  sel_date.value = base.toISOString().slice(0,10);
-  await onDateChange();
-}
-
-async function goNextDay(){
-  const base = new Date((sel_date.value || todayStr()) + "T12:00:00");
-  base.setDate(base.getDate() + 1);
-  sel_date.value = base.toISOString().slice(0,10);
-  await onDateChange();
-}
-
-async function loadDayData(){
-  const dt = sel_date.value || todayStr();
-  currentActiveDate = dt;
-  active_date_lbl.innerText = `(${formatTrDate(dt)})`;
-  const [resMeals, resWater, resWeek] = await Promise.all([
-    api('/api/mtoday',{uid, dt}),
-    api('/api/water_get',{uid, dt}),
-    api('/api/weekly',{uid, dt, base_dt: startDate || todayStr(), cal_target: prof.cal || 2000})
-  ]);
-  myLogs = resMeals.logs || [];
-  waterMl = resWater.ml || 0;
-  streakDays = resWeek.days || [];
-  flameHistory = resWeek.history || [];
-  frequentFoods = resWeek.frequent_foods || [];
-  journeyDay = resWeek.journey_day || 1;
-  if(resWeek.coach_note){
-    coach_note_text.innerText = resWeek.coach_note;
-    coach_note_banner.classList.remove('hidden');
-  } else {
-    coach_note_banner.classList.add('hidden');
-  }
-  if(resWeek.streak24){ streak24State = resWeek.streak24; update24hBadge(); }
-  renderAll(); renderWater(); renderStreakBar(); renderEvolution(); renderQuickFoods();
-}
-
-function renderQuickFoods(){
-  const bar = document.getElementById('quick_foods_bar');
-  if(!frequentFoods || !frequentFoods.length){ bar.classList.add('hidden'); return; }
-  bar.classList.remove('hidden');
-  bar.innerHTML = `<span style="font-size:12px;font-weight:800;color:#10b981">⚡ Sık Yediklerin:</span>` +
-    frequentFoods.map(fn => `<button type="button" class="qchip" onclick="selectQuickFood('${fn.replace(/'/g,"\\'")}')">+ ${fn}</button>`).join('');
-}
-
-function selectQuickFood(foodName){ fsearch.value = ''; filterFoods(foodName); }
-
-function renderStreakBar(){
-  if(!streakDays.length) return;
-  const curDt = sel_date.value || todayStr();
-  let litCount = 0;
-
-  streak_days.innerHTML = streakDays.map((d, i) => {
-    const isLit = d.lit;
-    const hasData = d.cal > 0 || d.ml > 0;
-    if(isLit) litCount++;
-    const isSel = d.dt === curDt;
-    const shortDt = d.dt ? (d.dt.slice(8,10) + '.' + d.dt.slice(5,7)) : '';
-    let iconHtml = '<span class="empty-slot"></span>';
-    if(isLit) iconHtml = '<span class="flame">🔥</span>';
-    else if(d.over) iconHtml = '<span class="flame">⚠️</span>';
-    else if(hasData) iconHtml = '<span class="flame">🥗</span>';
-    const calTag = d.cal > 0 ? `<span class="dcal">${Math.round(d.cal)} kcal</span>` : `<span class="dcal" style="color:var(--text-muted)">0 kcal</span>`;
-    return `<div class="sday ${isLit?'lit':(hasData?'hasdata':'')} ${d.over?'over':''} ${isSel?'selected':''}" onclick="inspectStreakDay(${i})">
-      ${iconHtml}<span class="dnum">${d.step}. Gün</span><span class="dname">${shortDt}</span>${calTag}
-    </div>`;
-  }).join('');
-
-  streak_count.innerText = `(${litCount}/7 Alev)`;
-  total_flames_badge.innerText = flameHistory.filter(x => x.lit).length;
-}
-
-function inspectStreakDay(i){
-  const d = streakDays[i]; if(!d) return;
-  const target = prof.cal || 2000;
-  let statusTxt = '⚪ Bu tarihte henüz kayıt girilmedi.';
-  if(d.lit) statusTxt = '🔥 Hedef tamamlandı, ALEV KAZANILDI!';
-  else if(d.over) statusTxt = '⚠️ Hedef kalorinin üzerine çıkıldı.';
-  else if(d.cal > 0) statusTxt = '✅ Bu güne ait kayıtlar korunuyor.';
-
-  const foodsSummary = (d.foods && d.foods.length)
-    ? `<div style="margin-top:4px;font-size:12px;color:var(--text-main)"><b>Besinler:</b> ${d.foods.join(', ')}</div>` : '';
-
-  streak_pop.innerHTML = `
-    <div style="flex:1">
-      <b>📅 ${formatTrDate(d.dt)} (${d.step}. Gün):</b> ${statusTxt}<br>
-      <span style="color:var(--text-sub)">Alınan Kalori: <b>${Math.round(d.cal)} / ${target} kcal</b> • P: <b>${Math.round(d.p||0)}g</b> • K: <b>${Math.round(d.c||0)}g</b> • Y: <b>${Math.round(d.f||0)}g</b> • Su: <b>${d.ml||0}ml</b></span>
-      ${foodsSummary}
-    </div>
-    <button class="sm" onclick="sel_date.value='${d.dt}';onDateChange()">O Güne Dön</button>`;
-  streak_pop.classList.remove('hidden');
-}
-
-function buildStageCharacterSvg(stageIdx, c1, c2){
-  const gid = `grad_st_${stageIdx}`;
-  const defs = `<defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${c1}"/><stop offset="100%" stop-color="${c2}"/></linearGradient></defs>`;
-  const faces = [
-    `<path d="M24 11 L28 13 M36 11 L32 13" stroke="#0f172a" stroke-width="1.4" stroke-linecap="round"/><circle cx="26.5" cy="14.5" r="1.2" fill="#0f172a"/><circle cx="33.5" cy="14.5" r="1.2" fill="#0f172a"/><path d="M26.5 19.5 Q30 16.5 33.5 19.5" stroke="#0f172a" stroke-width="1.6" fill="none" stroke-linecap="round"/><path d="M38 11 Q39.5 13 38 14.5 Q36.5 13 38 11 Z" fill="#38bdf8"/>`,
-    `<line x1="24.5" y1="12" x2="28" y2="12.5" stroke="#0f172a" stroke-width="1.3" stroke-linecap="round"/><line x1="35.5" y1="12" x2="32" y2="12.5" stroke="#0f172a" stroke-width="1.3" stroke-linecap="round"/><circle cx="26.5" cy="14.5" r="1.2" fill="#0f172a"/><circle cx="33.5" cy="14.5" r="1.2" fill="#0f172a"/><path d="M26.5 18.8 Q30 17.5 33.5 18.8" stroke="#0f172a" stroke-width="1.5" fill="none" stroke-linecap="round"/>`,
-    `<circle cx="26.5" cy="14" r="1.3" fill="#0f172a"/><circle cx="33.5" cy="14" r="1.3" fill="#0f172a"/><path d="M26.5 17.5 Q30 20 33.5 17.5" stroke="#0f172a" stroke-width="1.6" fill="none" stroke-linecap="round"/>`,
-    `<path d="M25 14 Q26.5 12.2 28 14" stroke="#0f172a" stroke-width="1.5" fill="none" stroke-linecap="round"/><path d="M32 14 Q33.5 12.2 35 14" stroke="#0f172a" stroke-width="1.5" fill="none" stroke-linecap="round"/><path d="M26 17 Q30 21.5 34 17 Z" fill="#0f172a"/>`,
-    `<path d="M25 14 Q26.5 12 28 14" stroke="#0f172a" stroke-width="1.6" fill="none" stroke-linecap="round"/><path d="M32 14 Q33.5 12 35 14" stroke="#0f172a" stroke-width="1.6" fill="none" stroke-linecap="round"/><path d="M25.5 16.8 Q30 22 34.5 16.8 Z" fill="#0f172a"/><polygon points="10,12 11.5,15 14.5,15.5 12,17.5 12.8,20.5 10,18.8 7.2,20.5 8,17.5 5.5,15.5 8.5,15" fill="#fbbf24"/><polygon points="50,12 51.5,15 54.5,15.5 52,17.5 52.8,20.5 50,18.8 47.2,20.5 48,17.5 45.5,15.5 48.5,15" fill="#fbbf24"/>`
-  ];
-  const bodies = [
-    `<ellipse cx="30" cy="36" rx="13.5" ry="13" fill="url(#${gid})"/><path d="M17 29 Q12 37 14 46" stroke="${c2}" stroke-width="4.5" stroke-linecap="round" fill="none"/><path d="M43 29 Q48 37 46 46" stroke="${c2}" stroke-width="4.5" stroke-linecap="round" fill="none"/><path d="M24 47 L22 65" stroke="${c2}" stroke-width="5.5" stroke-linecap="round"/><path d="M36 47 L38 65" stroke="${c2}" stroke-width="5.5" stroke-linecap="round"/>`,
-    `<path d="M19 25 Q30 23 41 25 L40 47 Q30 49 20 47 Z" fill="url(#${gid})"/><path d="M18 26 Q13 35 15 45" stroke="${c2}" stroke-width="4.3" stroke-linecap="round" fill="none"/><path d="M42 26 Q47 35 45 45" stroke="${c2}" stroke-width="4.3" stroke-linecap="round" fill="none"/><path d="M24 47 L23 65" stroke="${c2}" stroke-width="5.2" stroke-linecap="round"/><path d="M36 47 L37 65" stroke="${c2}" stroke-width="5.2" stroke-linecap="round"/>`,
-    `<path d="M17 24 L43 24 L38 47 L22 47 Z" fill="url(#${gid})"/><line x1="30" y1="27" x2="30" y2="44" stroke="rgba(15,23,42,0.28)" stroke-width="1.3" stroke-linecap="round"/><path d="M16 25 L12 36 L15 45" stroke="${c1}" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M44 25 L48 36 L45 45" stroke="${c1}" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M24.5 47 L23.5 66" stroke="${c2}" stroke-width="5" stroke-linecap="round"/><path d="M35.5 47 L36.5 66" stroke="${c2}" stroke-width="5" stroke-linecap="round"/>`,
-    `<path d="M15 24 L45 24 L37 47 L23 47 Z" fill="url(#${gid})"/><path d="M22 30 Q30 33 38 30 M26 36 H34 M26 41 H34" stroke="rgba(15,23,42,0.34)" stroke-width="1.4" stroke-linecap="round" fill="none"/><path d="M15 25 L10 34 L14 27" stroke="${c1}" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M45 25 L50 34 L46 27" stroke="${c1}" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M25 47 L23.5 66" stroke="${c2}" stroke-width="5.2" stroke-linecap="round"/><path d="M35 47 L36.5 66" stroke="${c2}" stroke-width="5.2" stroke-linecap="round"/>`,
-    `<path d="M14 23 L46 23 L36.5 47 L23.5 47 Z" fill="url(#${gid})"/><path d="M21 29 Q30 33 39 29 M30 31 V44 M26 36 H34 M26 41 H34" stroke="rgba(15,23,42,0.38)" stroke-width="1.4" stroke-linecap="round" fill="none"/><path d="M14 24 L8 29 L11 19" stroke="${c1}" stroke-width="4.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M46 24 L52 29 L49 19" stroke="${c1}" stroke-width="4.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M25 47 L23 66" stroke="${c2}" stroke-width="5.5" stroke-linecap="round"/><path d="M35 47 L37 66" stroke="${c2}" stroke-width="5.5" stroke-linecap="round"/>`
-  ];
-  return `<svg viewBox="0 0 60 70">${defs}${bodies[stageIdx]}<circle cx="30" cy="14.5" r="7.5" fill="url(#${gid})"/>${faces[stageIdx]}</svg>`;
+function charSvg(stageIdx, gender){
+  const isF = gender === 'female';
+  const skin='#f1c27d', hair='#2c1810';
+  const top=isF ? ['#ec4899','#f43f5e','#8b5cf6','#0ea5e9','#10b981'][stageIdx] : ['#64748b','#3b82f6','#0284c7','#059669','#f59e0b'][stageIdx];
+  const bot=isF ? '#334155' : '#1e293b';
+  const torsoW=[30,26,22,20,24][stageIdx];
+  const waistW=[32,26,21,18,17][stageIdx];
+  const shW=[26,28,31,34,39][stageIdx];
+  const tx=30, shY=28, hipY=54;
+  const cx=tx;
+  const hairSvg = isF
+    ? `<path d="M${cx-9},15 C${cx-12},2 ${cx+12},2 ${cx+9},15 L${cx+10},26 L${cx-10},26 Z" fill="${hair}"/>`
+    : `<path d="M${cx-8},12 C${cx-8},4 ${cx+8},4 ${cx+8},12 Z" fill="${hair}"/>`;
+  const smile=[
+    `M${cx-3},19 Q${cx},17 ${cx+3},19`,
+    `M${cx-3},19 Q${cx},19 ${cx+3},19`,
+    `M${cx-3},18.5 Q${cx},21 ${cx+3},18.5`,
+    `M${cx-3.5},18 Q${cx},21.5 ${cx+3.5},18`,
+    `M${cx-4},17.5 Q${cx},22 ${cx+4},17.5`
+  ][stageIdx];
+  const crown = stageIdx===4 ? `<polygon points="${cx-7},5 ${cx-4},0 ${cx},4 ${cx+4},0 ${cx+7},5" fill="#fbbf24" stroke="#b45309" stroke-width="0.6"/>` : '';
+  return `<svg viewBox="0 0 60 76" xmlns="http://www.w3.org/2000/svg">
+    ${crown}${hairSvg}
+    <circle cx="${cx}" cy="15" r="8" fill="${skin}"/>
+    <circle cx="${cx-2.5}" cy="14.5" r="0.9" fill="#1e293b"/>
+    <circle cx="${cx+2.5}" cy="14.5" r="0.9" fill="#1e293b"/>
+    <path d="${smile}" stroke="#7c2d12" stroke-width="1.2" fill="none" stroke-linecap="round"/>
+    <path d="M${cx-shW/2},${shY} L${cx+shW/2},${shY} L${cx+waistW/2},${hipY} L${cx-waistW/2},${hipY} Z" fill="${top}"/>
+    <rect x="${cx-torsoW/3}" y="${hipY}" width="${(torsoW/3)*2}" height="18" rx="4" fill="${bot}"/>
+    <line x1="${cx}" y1="${hipY+3}" x2="${cx}" y2="${hipY+18}" stroke="rgba(255,255,255,0.22)" stroke-width="1.3"/>
+  </svg>`;
 }
 
 function renderEvolution(){
+  const info = getEvoStageInfo(journeyDay);
+  evo_badge.innerText = info.title;
+  const chipSt = document.getElementById('chip_stage');
+  if(chipSt) chipSt.innerText = '🏆 ' + info.title;
   const stages = [
-    { day: 1,  lbl: '1. Gün',   sub: 'Başlangıç',  mood: '😔', c1: '#cbd5e1', c2: '#64748b' },
-    { day: 14, lbl: '2. Hafta', sub: 'Toparlanma', mood: '😕', c1: '#7dd3fc', c2: '#0284c7' },
-    { day: 30, lbl: '1. Ay',    sub: 'Fit Form',   mood: '🙂', c1: '#34d399', c2: '#059669' },
-    { day: 60, lbl: '2. Ay',    sub: 'Atletik',    mood: '😄', c1: '#fbbf24', c2: '#d97706' },
-    { day: 90, lbl: '3. Ay',    sub: 'Zirve Fit',  mood: '🤩', c1: '#fb923c', c2: '#ea580c' }
+    {lbl:'1. Gün', sub:'Başlangıç', mood:'😮‍💨'},
+    {lbl:'14. Gün', sub:'Toparlanma', mood:'🙂'},
+    {lbl:'30. Gün', sub:'Fit Adım', mood:'😄'},
+    {lbl:'60. Gün', sub:'Atletik', mood:'💪'},
+    {lbl:'90. Gün', sub:'Zirve Form', mood:'👑'}
   ];
-  let curIdx = 0;
-  for(let i=0; i<stages.length; i++) if(journeyDay >= stages[i].day) curIdx = i;
-  const stageTxt = `${journeyDay}. Gün • ${stages[curIdx].sub}`;
-  evo_badge.innerText = stageTxt;
-  updateUserHeaderBadges(stageTxt);
-  evo_stages.innerHTML = stages.map((st, idx) => {
-    const unlocked = journeyDay >= st.day;
-    const isCur = idx === curIdx;
-    return `<div class="estage ${unlocked?'unlocked':''} ${isCur?'current':''}"><span class="mood-tag">${st.mood}</span>${buildStageCharacterSvg(idx, st.c1, st.c2)}<span class="elbl">${st.lbl}</span><span class="esub">${st.sub}</span></div>`;
+  evo_stages.innerHTML = stages.map((st,i)=>{
+    const cls = i===info.idx ? 'current' : (i<info.idx ? 'unlocked' : '');
+    return `<div class="estage ${cls}">
+      <span class="mood-tag">${st.mood}</span>
+      ${charSvg(i, prof.g)}
+      <span class="elbl">${st.lbl}</span>
+      <span class="esub">${st.sub}</span>
+    </div>`;
   }).join('');
 }
 
-function renderWater(){
-  const goal = parseInt(w_goal.innerText) || 2500;
-  const pct = Math.min(100, Math.round((waterMl / goal) * 100));
-  w_cur.innerText = waterMl; w_pct.innerText = pct + '%'; w_pct_badge.innerText = pct + '%';
-  w_wave.style.height = pct + '%';
-  w_glasses.innerText = `${(waterMl / 200).toFixed(1)} Bardak içildi`;
+function openDatePicker(){
+  if(sel_date.showPicker){ sel_date.showPicker(); } else { sel_date.focus(); sel_date.click(); }
 }
 
-async function addWater(delta){
-  const dt = sel_date.value || todayStr();
-  waterMl = Math.max(0, waterMl + delta);
-  renderWater();
-  const wres = await api('/api/water_set',{uid, dt, ml: waterMl});
-  if(wres && wres.streak24){ streak24State = wres.streak24; update24hBadge(); }
-  const resWeek = await api('/api/weekly',{uid, dt, base_dt: startDate || todayStr(), cal_target: prof.cal || 2000});
-  streakDays = resWeek.days || []; flameHistory = resWeek.history || [];
-  renderStreakBar();
+function onDateChange(){
+  if(!sel_date.value) return;
+  currentActiveDate = sel_date.value;
+  localStorage.setItem('dl_last_date_' + uid, currentActiveDate);
+  save_banner.classList.add('hidden');
+  loadLogs();
 }
 
-async function loadWeights(){
-  const r = await api('/api/weight_list',{uid});
-  weightList = r.weights || [];
-  if(weightList.length) cur_weight_big.innerText = weightList[0].w + ' kg';
-  else if(prof && prof.w) cur_weight_big.innerText = prof.w + ' kg';
-  if(weightList.length >= 2){
-    const diff = (weightList[0].w - weightList[weightList.length-1].w).toFixed(1);
-    w_diff.innerText = (diff > 0 ? '+' : '') + diff + ' kg';
-    w_diff.style.color = diff <= 0 ? '#10b981' : '#f97316';
-  } else w_diff.innerText = 'Başlangıç';
-  weight_hist.innerHTML = weightList.length ? weightList.map(it => `<div class="wrow"><span>📅 ${formatTrDate(it.dt)}</span><b>${it.w} kg</b></div>`).join('') : '<div style="color:var(--text-muted);padding:4px">Henüz kilo kaydı girilmedi</div>';
+function goPrevDay(){
+  const d = new Date((currentActiveDate || todayStr()) + 'T12:00:00');
+  d.setDate(d.getDate() - 1);
+  currentActiveDate = d.toISOString().slice(0,10);
+  sel_date.value = currentActiveDate;
+  localStorage.setItem('dl_last_date_' + uid, currentActiveDate);
+  save_banner.classList.add('hidden');
+  loadLogs();
 }
 
-async function logWeight(){
-  const val = parseFloat(new_w.value);
-  if(isNaN(val) || val <= 20 || val > 350){ alert("Geçerli bir kilo değeri girin."); return; }
-  const dt = sel_date.value || todayStr();
-  await api('/api/weight_add',{uid, w: val, dt});
-  prof.w = val; w_goal.innerText = Math.round(val * 33);
-  renderWater(); new_w.value = ''; await loadWeights();
+function goNextDay(){
+  const d = new Date((currentActiveDate || todayStr()) + 'T12:00:00');
+  d.setDate(d.getDate() + 1);
+  currentActiveDate = d.toISOString().slice(0,10);
+  sel_date.value = currentActiveDate;
+  localStorage.setItem('dl_last_date_' + uid, currentActiveDate);
+  save_banner.classList.add('hidden');
+  loadLogs();
 }
 
-async function loadFoods(selectName=""){
+async function saveDayExplicit(){
+  const dt = currentActiveDate || todayStr();
+  const r = await api('/api/save_day', { uid, date: dt });
+  if(r.ok){
+    localStorage.setItem('dl_last_date_' + uid, dt);
+    save_banner_txt.innerText = `✅ ${formatTrDate(dt)} kaydedildi! Toplam: ${Math.round(r.cal)} kcal • ${r.meal_count} öğün • ${r.water_ml} ml su`;
+    save_banner.classList.remove('hidden');
+    await loadLogs();
+  }
+}
+
+async function loadFoods(selectName=''){
   const r = await api('/api/foods',{});
-  const seen = new Set();
-  allFoods = (r.foods || []).filter(f => { const k = normTr(f.name); if(seen.has(k)) return false; seen.add(k); return true; });
+  allFoods = r.foods;
   filterFoods(selectName);
 }
 
-function filterFoods(selectName=""){
+function filterFoods(selectName=''){
   const q = normTr(fsearch.value);
-  filteredFoods = q ? allFoods.filter(f => normTr(f.name).includes(q)) : allFoods;
-  sf.innerHTML = filteredFoods.map((f,i)=>`<option value="${i}">${f.name} (100g = ${f.cal} kcal)</option>`).join('');
+  filteredFoods = allFoods.filter(f => !q || normTr(f.name).includes(q));
+  if(!filteredFoods.length){
+    sf.innerHTML = `<option value="">-- Eşleşen besin yok (İnternetten veya Barkodla ekle) --</option>`;
+    pbar.innerHTML = `<div style="text-align:center;color:var(--text-muted);font-size:13px">Listede bulunamadı. Yukarıdan "📷 Barkod Okut" veya "🔍 İnternetten Bul" butonuna tıklayabilirsin.</div>`;
+    return;
+  }
+  sf.innerHTML = filteredFoods.map((f,i)=>`<option value="${i}">${f.name} (${f.cal} kcal/100g)</option>`).join('');
   if(selectName){
-    const target = normTr(selectName);
-    const idxFound = filteredFoods.findIndex(x=>normTr(x.name)===target);
-    if(idxFound >= 0) sf.selectedIndex = idxFound;
+    const idxMatch = filteredFoods.findIndex(f => normTr(f.name) === normTr(selectName));
+    if(idxMatch >= 0) sf.value = String(idxMatch);
   }
   prev();
 }
 
 function onUnitChange(){
-  const unitFactor = parseFloat(sunit.value);
-  if(unitFactor === 1){ if(parseFloat(ig.value) < 10) ig.value = 100; }
-  else { if(parseFloat(ig.value) >= 20) ig.value = 1; }
+  const uVal = +sunit.value;
+  ig.value = uVal === 1 ? 100 : 1;
   prev();
 }
 
-function getComputedMeasure(){
-  const qty = parseFloat(ig.value) || 0;
-  const opt = sunit.options[sunit.selectedIndex];
-  const factor = parseFloat(opt.value);
-  const label = opt.getAttribute('data-label');
-  const totalGrams = qty * factor;
-  const desc = factor === 1 ? `${totalGrams}g` : `${qty} ${label} (${totalGrams}g)`;
-  return { qty, factor, label, totalGrams, desc };
-}
-
 function prev(){
-  const f = filteredFoods[parseInt(sf.value)];
-  const m = getComputedMeasure();
-  if(!f){ pbar.innerHTML = `<div style="text-align:center;color:var(--text-muted)">Eşleşen besin bulunamadı.</div>`; return; }
-  const r = m.totalGrams / 100.0;
+  const f = filteredFoods[+sf.value];
+  if(!f){ pbar.innerHTML=''; return; }
+  const qty = Math.max(0, +ig.value || 0);
+  const unitG = +sunit.value;
+  const totalG = qty * unitG;
+  const k = totalG / 100;
+  const uLabel = sunit.options[sunit.selectedIndex].dataset.label;
   pbar.innerHTML = `
-    <div class="prev-head">Seçili Ölçü: <b style="color:var(--text-main);font-size:16px">${m.desc} ${f.name}</b></div>
+    <div class="prev-head"><b>${f.name}</b> — ${qty} ${uLabel} (Toplam <b>${Math.round(totalG)} g</b>) için besin değerleri:</div>
     <div class="prev-grid">
-      <div class="pcard" style="border-bottom:3px solid #10b981"><span style="color:#10b981">KALORİ</span><b>${(f.cal*r).toFixed(0)} kcal</b></div>
-      <div class="pcard" style="border-bottom:3px solid #3b82f6"><span style="color:#3b82f6">PROTEİN</span><b style="color:#3b82f6">${(f.p*r).toFixed(1)} g</b></div>
-      <div class="pcard" style="border-bottom:3px solid #f97316"><span style="color:#f97316">KARB</span><b style="color:#f97316">${(f.c*r).toFixed(1)} g</b></div>
-      <div class="pcard" style="border-bottom:3px solid #eab308"><span style="color:#eab308">YAĞ</span><b style="color:#eab308">${(f.f*r).toFixed(1)} g</b></div>
-      <div class="pcard" style="border-bottom:3px solid #ef4444"><span style="color:#ef4444">ŞEKER</span><b style="color:#ef4444">${(f.s*r).toFixed(1)} g</b></div>
+      <div class="pcard"><span style="color:#10b981">KALORİ</span><b style="color:#10b981">${(f.cal*k).toFixed(0)} kcal</b></div>
+      <div class="pcard"><span style="color:#3b82f6">PROTEİN</span><b style="color:#3b82f6">${(f.p*k).toFixed(1)} g</b></div>
+      <div class="pcard"><span style="color:#f97316">KARB</span><b style="color:#f97316">${(f.c*k).toFixed(1)} g</b></div>
+      <div class="pcard"><span style="color:#eab308">YAĞ</span><b style="color:#eab308">${(f.f*k).toFixed(1)} g</b></div>
+      <div class="pcard"><span style="color:#ef4444">ŞEKER</span><b style="color:#ef4444">${(f.s*k).toFixed(1)} g</b></div>
     </div>`;
 }
 
-function renderOnlineList(items, loadingMore=false){
-  onlineItems = items;
-  if(!items.length && !loadingMore){ ores.innerHTML = '<div style="color:#ef4444;font-size:13px;padding:6px">Sonuç bulunamadı.</div>'; return; }
-  let html = items.map((it,i)=>`<div class="online-item"><div><b style="font-size:14px">${it.name}</b><span class="badge ${it.src==='İnternet'?'web':''}">${it.src||'Hazır'}</span><br><span style="color:var(--text-sub)">100g: <b>${it.cal} kcal</b> | P:${it.p}g K:${it.c}g Y:${it.f}g Ş:${it.s}g</span></div><button class="sm" onclick="pickOnline(${i})">Seç ve Yükle</button></div>`).join('');
-  if(loadingMore) html += '<div style="color:#3b82f6;font-size:12px;padding:6px;text-align:center">🌐 İnternetten ek çeşitler getiriliyor...</div>';
-  ores.innerHTML = html;
+function toggleOnlinePanel(){
+  nfb.classList.toggle('hidden');
+  if(!nfb.classList.contains('hidden')) oq.focus();
 }
 
 function onOnlineInput(){
-  const raw = oq.value.trim(), qNorm = normTr(raw);
   clearTimeout(searchTimer);
-  if(!qNorm){ ores.innerHTML = ''; onlineItems = []; return; }
-  const localMatches = allFoods.filter(f => normTr(f.name).includes(qNorm)).map(f => ({name:f.name, cal:f.cal, p:f.p, c:f.c, f:f.f, s:f.s, src:'Kayıtlı'}));
-  renderOnlineList(localMatches, qNorm.length >= 2);
-  if(qNorm.length >= 2) searchTimer = setTimeout(() => searchOnline(false), 350);
+  const q = oq.value.trim();
+  if(!q){ ores.innerHTML=''; return; }
+  searchTimer = setTimeout(()=>searchOnline(false), 350);
 }
 
-async function searchOnline(manualClick=false){
-  const raw = oq.value.trim(), qNorm = normTr(raw); if(!qNorm) return;
+async function searchOnline(manual){
+  const q = oq.value.trim();
+  if(!q) return;
   const token = ++activeSearchToken;
-  const localMatches = allFoods.filter(f => normTr(f.name).includes(qNorm)).map(f => ({name:f.name, cal:f.cal, p:f.p, c:f.c, f:f.f, s:f.s, src:'Kayıtlı'}));
-  if(manualClick) renderOnlineList(localMatches, true);
-  try{
-    const r = await api('/api/search_online',{q: raw});
-    if(token !== activeSearchToken) return;
-    const merged = [], seen = new Set();
-    for(const item of [...localMatches, ...(r.items || [])]){ const k = normTr(item.name); if(!seen.has(k)){ seen.add(k); merged.push(item); } }
-    renderOnlineList(merged, false);
-  }catch(e){ if(token === activeSearchToken) renderOnlineList(localMatches, false); }
+  ores.innerHTML = `<div style="font-size:13px;color:var(--text-muted);padding:8px">🔎 "${q}" aranıyor...</div>`;
+  const r = await api('/api/search_online', {q});
+  if(token !== activeSearchToken) return;
+  onlineItems = r.items || [];
+  if(!onlineItems.length){
+    ores.innerHTML = `<div style="font-size:13px;color:#f59e0b;padding:8px">Sonuç bulunamadı. Aşağıdaki 2. bölümden kendin ekleyebilirsin.</div>`;
+    return;
+  }
+  ores.innerHTML = onlineItems.map((it,i)=>`
+    <div class="online-item">
+      <div>
+        <b>${it.name}</b><span class="badge ${it.src==='İnternet'?'web':''}">${it.src}</span>
+        <div style="font-size:12px;color:var(--text-sub)">${it.cal} kcal • P:${it.p}g • K:${it.c}g • Y:${it.f}g • Ş:${it.s}g (100g)</div>
+      </div>
+      <button class="sm" onclick="pickOnline(${i})">Listeye Ekle</button>
+    </div>`).join('');
 }
 
 async function pickOnline(i){
-  const it = onlineItems[i]; if(!it) return;
-  await api('/api/fadd', it);
-  oq.value = ''; ores.innerHTML = ''; fsearch.value = ''; nfb.classList.add('hidden');
+  const it = onlineItems[i];
+  if(!it) return;
+  await api('/api/fadd', {name:it.name, cal:it.cal, p:it.p, c:it.c, f:it.f, s:it.s});
+  fsearch.value = '';
   await loadFoods(it.name);
+  nfb.classList.add('hidden');
 }
 
 async function addFood(){
-  const newName = nfn.value.trim();
-  if(!newName || !nfc.value){ alert("Besin adı ve kalorisini girin."); return; }
-  await api('/api/fadd',{name:newName,cal:+nfc.value,p:+nfp.value||0,c:+nfcb.value||0,f:+nff.value||0,s:+nfs.value||0});
-  nfn.value=''; nfc.value=''; nfp.value=''; nfcb.value=''; nff.value=''; nfs.value=''; oq.value=''; ores.innerHTML=''; fsearch.value=''; nfb.classList.add('hidden');
-  await loadFoods(newName);
+  if(!nfn.value.trim() || !nfc.value){ alert('Besin adı ve 100g kalorisi zorunludur.'); return; }
+  const nm = nfn.value.trim();
+  await api('/api/fadd', {name:nm, cal:+nfc.value, p:+nfp.value||0, c:+nfcb.value||0, f:+nff.value||0, s:+nfs.value||0});
+  nfn.value=''; nfc.value=''; nfp.value=''; nfcb.value=''; nff.value=''; nfs.value='';
+  fsearch.value = '';
+  await loadFoods(nm);
+  nfb.classList.add('hidden');
 }
 
+/* ==================== BARKOD TARAYICI ==================== */
+async function openBarcodeModal(){
+  barcode_modal.classList.remove('hidden');
+  barcode_not_found.classList.add('hidden');
+  barcode_manual.value = '';
+  lastScannedCode = '';
+  barcodeBusy = false;
+  barcode_status.style.color = 'var(--text-sub)';
+  barcode_status.innerText = 'Kamera açılıyor...';
+
+  try{
+    if(!html5Qr) html5Qr = new Html5Qrcode('barcode_reader');
+    await html5Qr.start(
+      { facingMode: 'environment' },
+      { fps: 12, qrbox: { width: 260, height: 130 } },
+      async (decodedText) => {
+        if(barcodeBusy) return;
+        const clean = decodedText.trim();
+        if(!clean || clean === lastScannedCode) return;
+        lastScannedCode = clean;
+        barcode_manual.value = clean;
+        await handleBarcodeLookup(clean);
+      },
+      () => {}
+    );
+    barcode_status.innerText = 'Kamerayı ürün barkoduna tut...';
+  }catch(err){
+    barcode_status.style.color = '#f59e0b';
+    barcode_status.innerText = 'Kamera açılamadı (mobilde HTTPS gerekir). Barkodu aşağıya elle yazabilirsin.';
+  }
+}
+
+async function stopBarcodeCamera(){
+  if(html5Qr && html5Qr.isScanning){
+    try{ await html5Qr.stop(); }catch(e){}
+  }
+}
+
+async function closeBarcodeModal(){
+  await stopBarcodeCamera();
+  barcode_modal.classList.add('hidden');
+}
+
+async function submitManualBarcode(){
+  const code = barcode_manual.value.trim();
+  if(!code){ barcode_status.innerText = 'Lütfen barkod numarası gir.'; return; }
+  await handleBarcodeLookup(code);
+}
+
+async function handleBarcodeLookup(code){
+  barcodeBusy = true;
+  barcode_not_found.classList.add('hidden');
+  barcode_status.style.color = '#38bdf8';
+  barcode_status.innerText = `🔍 ${code} aranıyor ve besinlere kaydediliyor...`;
+
+  try{
+    const r = await api('/api/barcode', { code });
+    if(r.found && r.food){
+      await stopBarcodeCamera();
+      barcode_status.style.color = '#10b981';
+      barcode_status.innerText = `✅ Bulundu ve kaydedildi: ${r.food.name}`;
+      fsearch.value = '';
+      await loadFoods(r.food.name);
+      setTimeout(() => closeBarcodeModal(), 700);
+    } else {
+      barcode_status.style.color = '#f59e0b';
+      barcode_status.innerText = `⚠️ ${code} veritabanında bulunamadı. Aşağıdan 1 kere kaydedebilirsin.`;
+      bm_name.value = ''; bm_cal.value = ''; bm_p.value = ''; bm_c.value = ''; bm_f.value = '';
+      barcode_not_found.classList.remove('hidden');
+    }
+  }catch(e){
+    barcode_status.style.color = '#ef4444';
+    barcode_status.innerText = 'Bağlantı hatası: ' + e;
+  }
+  barcodeBusy = false;
+}
+
+async function saveManualBarcodeFood(){
+  const code = barcode_manual.value.trim();
+  const name = bm_name.value.trim();
+  const cal = parseFloat(bm_cal.value);
+  if(!code || !name || isNaN(cal)){
+    barcode_status.style.color = '#ef4444';
+    barcode_status.innerText = 'Ürün adı ve 100g kalori zorunludur.';
+    return;
+  }
+  await api('/api/fadd', {
+    name, cal,
+    p: parseFloat(bm_p.value) || 0,
+    c: parseFloat(bm_c.value) || 0,
+    f: parseFloat(bm_f.value) || 0,
+    s: 0,
+    barcode: code
+  });
+  await loadFoods(name);
+  await closeBarcodeModal();
+}
+
+/* ==================== ÖĞÜN & VERİ İŞLEMLERİ ==================== */
 async function addLog(){
-  const f = filteredFoods[parseInt(sf.value)];
-  const m = getComputedMeasure();
-  const mtype = sm_meal.value;
-  const dt = sel_date.value || todayStr();
-  if(!f || isNaN(m.totalGrams) || m.totalGrams <= 0){ alert("Lütfen geçerli bir besin ve ölçü girin."); return; }
-  const displayName = m.factor === 1 ? f.name : `${f.name} [${m.qty} ${m.label}]`;
-  const r = m.totalGrams / 100.0;
-  myLogs.push({ id: Date.now(), name: displayName, baseName: f.name, cal100: f.cal, p100: f.p, c100: f.c, f100: f.f, s100: f.s, mtype, g: m.totalGrams, cal: f.cal*r, p: f.p*r, c: f.c*r, f: f.f*r, s: f.s*r });
-  renderAll();
-  await syncDayToServer(dt);
-  const resWeek = await api('/api/weekly',{uid, dt, base_dt: startDate || todayStr(), cal_target: prof.cal || 2000});
-  streakDays = resWeek.days || []; flameHistory = resWeek.history || []; frequentFoods = resWeek.frequent_foods || frequentFoods; journeyDay = resWeek.journey_day || journeyDay;
-  renderStreakBar(); renderEvolution(); renderQuickFoods();
-  save_banner_txt.innerText = `✅ ${formatTrDate(dt)} tarihine kaydedildi!`;
-  save_banner.classList.remove('hidden');
+  const f = filteredFoods[+sf.value];
+  if(!f) return;
+  const qty = Math.max(0.1, +ig.value || 1);
+  const unitG = +sunit.value;
+  const grams = +(qty * unitG).toFixed(1);
+  const uLabel = sunit.options[sunit.selectedIndex].dataset.label;
+  const unit_txt = unitG === 1 ? `${grams}g` : `${qty} ${uLabel} (${Math.round(grams)}g)`;
+  await api('/api/ladd',{
+    uid, meal:sm_meal.value, fid:f.id, g:grams, unit_txt,
+    dt: currentActiveDate || todayStr()
+  });
+  await loadLogs();
 }
 
-async function editLog(id){
-  const item = myLogs.find(x=>x.id===id); if(!item) return;
-  const dt = sel_date.value || todayStr();
-  const val = parseFloat(prompt(item.name + " için yeni toplam gramajı girin (g):", item.g));
-  if(!isNaN(val) && val > 0){
-    const r = val / 100.0;
-    item.g = val; item.cal = item.cal100*r; item.p = item.p100*r; item.c = item.c100*r; item.f = item.f100*r; item.s = item.s100*r;
-    renderAll(); await syncDayToServer(dt);
-    const resWeek = await api('/api/weekly',{uid, dt, base_dt: startDate || todayStr(), cal_target: prof.cal || 2000});
-    streakDays = resWeek.days || []; flameHistory = resWeek.history || []; renderStreakBar();
-  }
+async function quickAddFood(fid, name){
+  await api('/api/ladd',{
+    uid, meal:sm_meal.value, fid, g:100, unit_txt:'100g',
+    dt: currentActiveDate || todayStr()
+  });
+  await loadLogs();
 }
 
-async function delLog(id){
-  const dt = sel_date.value || todayStr();
-  myLogs = myLogs.filter(x=>x.id!==id);
-  renderAll(); await syncDayToServer(dt);
-  const resWeek = await api('/api/weekly',{uid, dt, base_dt: startDate || todayStr(), cal_target: prof.cal || 2000});
-  streakDays = resWeek.days || []; flameHistory = resWeek.history || []; frequentFoods = resWeek.frequent_foods || []; journeyDay = resWeek.journey_day || journeyDay;
-  renderStreakBar(); renderEvolution(); renderQuickFoods();
+async function addWater(delta){
+  await api('/api/water',{uid, dt:currentActiveDate || todayStr(), delta});
+  await loadLogs();
 }
 
-function renderAll(){
-  const meals = ["Kahvaltı","Öğle Yemeği","Akşam Yemeği","Aperatif / Diğer"];
-  let tc=0, tp=0, tcb=0, tf=0, ts=0, html="";
-  for(const m of meals){
-    const its = myLogs.filter(x=>x.mtype===m);
-    const mCal = its.reduce((a,b)=>a+b.cal, 0);
-    html += `<div class="mcard"><div class="mhead"><b>${m}</b><span style="color:#10b981;font-weight:800;font-size:16px">${mCal.toFixed(0)} kcal</span></div>` +
-      (its.length ? its.map(it=>{
-        tc+=it.cal; tp+=it.p; tcb+=it.c; tf+=it.f; ts+=it.s;
-        return `<div class="mitem"><div><b style="font-size:15px">${it.name}</b> <span style="color:#10b981;font-weight:700">(${it.g}g)</span><div style="font-size:13px;color:var(--text-sub);margin-top:2px"><b>${it.cal.toFixed(0)} kcal</b> • P: ${it.p.toFixed(1)}g • K: ${it.c.toFixed(1)}g • Y: ${it.f.toFixed(1)}g</div></div><div style="display:flex;gap:6px"><button class="edit sm" onclick="editLog(${it.id})">Düzenle</button><button class="del sm" onclick="delLog(${it.id})">Sil</button></div></div>`;
-      }).join('') : '<div style="font-size:14px;color:var(--text-muted);padding:6px 0">Bu tarihte besin eklenmedi</div>') + '</div>';
-  }
-  mgrid.innerHTML = html;
-  rtaken.innerText = Math.round(tc) + ' kcal';
-  const rem = prof.cal - tc;
-  rrem.innerText = Math.round(rem) + ' kcal';
-  rrem.style.color = rem < 0 ? '#ef4444' : '#10b981';
-  const tP = Math.round(prof.cal*0.25/4), tC = Math.round(prof.cal*0.50/4), tF = Math.round(prof.cal*0.25/9), tS = Math.round(prof.cal*0.10/4);
-  mp.innerText = `${Math.round(tp)} g`; mp_t.innerText = `Hedef: ${tP} g (Kalan: ${Math.max(0, tP - Math.round(tp))}g)`;
-  mc.innerText = `${Math.round(tcb)} g`; mc_t.innerText = `Hedef: ${tC} g (Kalan: ${Math.max(0, tC - Math.round(tcb))}g)`;
-  mf.innerText = `${Math.round(tf)} g`; mf_t.innerText = `Hedef: ${tF} g (Kalan: ${Math.max(0, tF - Math.round(tf))}g)`;
-  ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
-ms.innerText = `${Math.round(ts)} g`; ms_t.innerText = `Limit: <${tS} g`;
+async function logWeight(){
+  const val = parseFloat(new_w.value);
+  if(!val || val < 20 || val > 350){ alert('Lütfen geçerli bir kilo girin.'); return; }
+  await api('/api/weight_log', {uid, w:val, dt:currentActiveDate || todayStr()});
+  new_w.value = '';
+  prof.w = val;
+  await loadLogs();
 }
-</script>
-<!-- DiyetLover Süper Eklenti: Garantili Buton + Çerçevesiz Barkod + Kalıcı Hesap + AI Asistan -->
-<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
-<style>
-  #barcode-modal {
-    display: none; position: fixed; inset: 0; z-index: 99999;
-    background: rgba(0,0,0,0.92); align-items: center; justify-content: center; padding: 10px;
-  }
-  #barcode-box {
-    width: 100%; max-width: 520px; max-height: 95vh; overflow-y: auto;
-    background: #1e293b; color: #fff; border-radius: 20px; padding: 18px;
-    box-shadow: 0 20px 60px rgba(0,0,0,0.6);
-  }
-  #barcode-reader {
-    width: 100%; min-height: 300px; border-radius: 14px;
-    overflow: hidden; background: #0f172a; margin: 12px 0;
-  }
-  #barcode-reader video { width: 100% !important; border-radius: 14px; }
-  #barcode-status { font-size: 14px; color: #cbd5e1; margin-top: 10px; line-height: 1.5; }
-  #open-barcode-btn {
-    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-    width: 100%; background: #10b981; color: #fff; border: none; border-radius: 12px;
-    padding: 13px 18px; font-weight: 700; font-size: 16px; cursor: pointer;
-    margin-bottom: 12px; box-shadow: 0 4px 14px rgba(16,185,129,0.35);
-  }
-  #open-barcode-fab {
-    position: fixed; left: 16px; bottom: 18px; z-index: 99990;
-    background: #10b981; color: #fff; border: none; border-radius: 999px;
-    padding: 12px 18px; font-weight: 700; font-size: 14px; cursor: pointer;
-    box-shadow: 0 8px 25px rgba(16,185,129,0.45);
-    display: flex; align-items: center; gap: 6px;
-  }
-  .bc-row { display: flex; gap: 8px; margin-top: 10px; }
-  .bc-input {
-    width: 100%; padding: 11px 12px; border-radius: 10px;
-    border: 1px solid #475569; background: #0f172a; color: #fff; font-size: 15px;
-  }
-  .bc-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 8px; }
-  .bc-btn {
-    border: none; border-radius: 10px; padding: 11px 14px;
-    font-weight: 700; font-size: 14px; cursor: pointer; color: #fff;
-  }
-  #bc-manual-form {
-    display: none; margin-top: 14px; padding-top: 12px; border-top: 1px solid #334155;
-  }
-  #dl-ai-fab {
-    position: fixed; right: 16px; bottom: 18px; z-index: 99990;
-    background: linear-gradient(135deg, #6366f1, #8b5cf6); color: #fff;
-    border: none; border-radius: 999px; padding: 12px 18px;
-    font-weight: 700; font-size: 14px; cursor: pointer;
-    box-shadow: 0 8px 25px rgba(99,102,241,0.45);
-    display: flex; align-items: center; gap: 6px;
-  }
-  #dl-ai-modal {
-    display: none; position: fixed; right: 14px; bottom: 76px; z-index: 99995;
-    width: calc(100% - 28px); max-width: 390px; max-height: 75vh;
-    background: #1e293b; color: #f8fafc; border-radius: 18px;
-    border: 1px solid #334155; box-shadow: 0 20px 50px rgba(0,0,0,0.55);
-    flex-direction: column; overflow: hidden;
-  }
-  #dl-ai-header {
-    padding: 12px 14px; background: #0f172a; display: flex;
-    justify-content: space-between; align-items: center; border-bottom: 1px solid #334155;
-  }
-  #dl-ai-msgs {
-    flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px;
-    max-height: 44vh; font-size: 13px; line-height: 1.45;
-  }
-  .ai-msg { padding: 9px 11px; border-radius: 12px; max-width: 90%; }
-  .ai-bot { background: #334155; color: #f1f5f9; align-self: flex-start; }
-  .ai-user { background: #6366f1; color: #fff; align-self: flex-end; }
-  .ai-alert { background: rgba(245,158,11,0.18); border: 1px solid #f59e0b; color: #fde68a; }
-  #dl-ai-quick {
-    display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px;
-    background: #0f172a; border-top: 1px solid #334155;
-  }
-  .ai-chip {
-    background: #1e293b; color: #cbd5e1; border: 1px solid #475569;
-    border-radius: 999px; padding: 5px 10px; font-size: 11px; cursor: pointer;
-  }
-  #dl-ai-input-row {
-    display: flex; gap: 6px; padding: 10px; background: #0f172a; border-top: 1px solid #334155;
-  }
-</style>
 
-<!-- Sol Altta Garantili Barkod Butonu -->
-<button type="button" id="open-barcode-fab" onclick="openBarcodeScanner()">📷 Barkod Okut</button>
+async function loadLogs(){
+  const dt = currentActiveDate || todayStr();
+  sel_date.value = dt;
+  active_date_lbl.innerText = `— ${formatTrDate(dt)}`;
+  const r = await api('/api/logs',{uid, dt});
+  myLogs = r.logs || [];
+  waterMl = r.water_ml || 0;
+  streakDays = r.streak || [];
+  flameHistory = r.flame_history || [];
+  frequentFoods = r.frequent_foods || [];
+  weightList = r.weights || [];
+  journeyDay = r.journey_day || 1;
+  startDate = r.start_date || dt;
+  if(r.streak_24h) streak24State = r.streak_24h;
+  update24hBadge();
 
-<!-- Barkod Modal -->
-<div id="barcode-modal">
-  <div id="barcode-box">
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-      <strong style="font-size:18px;">📷 Barkod Okut</strong>
-      <div style="display:flex;gap:8px;">
-        <button type="button" onclick="openBarcodeScanner()" class="bc-btn" style="background:#3b82f6;">Yeniden Dene</button>
-        <button type="button" onclick="closeBarcodeScanner()" class="bc-btn" style="background:#ef4444;">Kapat</button>
-      </div>
+  if(r.coach_note){
+    coach_note_text.innerText = r.coach_note;
+    coach_note_banner.classList.remove('hidden');
+  } else {
+    coach_note_banner.classList.add('hidden');
+  }
+
+  if(frequentFoods.length){
+    quick_foods_bar.classList.remove('hidden');
+    quick_foods_bar.innerHTML = `<span style="font-size:12px;font-weight:800;color:#10b981">⚡ Sık Yediklerin (Tek Tıkla 100g Ekle):</span>` +
+      frequentFoods.map(ff => `<button type="button" class="qchip" onclick="quickAddFood(${ff.id},'${ff.name.replace(/'/g,"\\'")}')">+ ${ff.name}</button>`).join('');
+  } else {
+    quick_foods_bar.classList.add('hidden');
+  }
+
+  renderEvolution();
+  renderWater();
+  renderWeights();
+  renderStreak();
+  renderMeals();
+}
+
+function renderWater(){
+  const goal = Math.round(prof.w * 35);
+  const pct = Math.min(100, Math.round((waterMl / Math.max(1,goal)) * 100));
+  w_cur.innerText = waterMl;
+  w_goal.innerText = goal;
+  w_pct.innerText = pct + '%';
+  w_pct_badge.innerText = pct + '%';
+  w_wave.style.height = pct + '%';
+  w_glasses.innerText = `${(waterMl/200).toFixed(1)} Bardak içildi`;
+}
+
+function renderWeights(){
+  if(!weightList.length){
+    cur_weight_big.innerText = prof.w + ' kg';
+    w_diff.innerText = 'Başlangıç';
+    weight_hist.innerHTML = '';
+    return;
+  }
+  const latest = weightList[0].w;
+  const first = weightList[weightList.length-1].w;
+  const diff = +(latest - first).toFixed(1);
+  cur_weight_big.innerText = latest + ' kg';
+  w_diff.innerText = diff === 0 ? 'Değişim yok' : (diff > 0 ? `+${diff} kg` : `${diff} kg`);
+  weight_hist.innerHTML = weightList.slice(0,6).map(x=>`<div class="wrow"><span>📅 ${formatTrDate(x.dt)}</span><b>${x.w} kg</b></div>`).join('');
+}
+
+function renderStreak(){
+  const litCount = streakDays.filter(x=>x.lit).length;
+  streak_count.innerText = `(${litCount}/7)`;
+  total_flames_badge.innerText = flameHistory.length;
+  streak_days.innerHTML = streakDays.map(d=>{
+    const isSel = d.dt === currentActiveDate;
+    const cls = `${d.lit?'lit':(d.over?'over':(d.cal>0?'hasdata':''))} ${isSel?'selected':''}`;
+    const icon = d.lit ? '<span class="flame">🔥</span>' : (d.over ? '<span class="flame">⚠️</span>' : '<span class="empty-slot"></span>');
+    return `<div class="sday ${cls}" onclick="jumpToDate('${d.dt}')">
+      ${icon}
+      <span class="dnum">${d.dnum}</span>
+      <span class="dname">${d.dname}</span>
+      <span class="dcal">${d.cal>0?Math.round(d.cal)+'k':'-'}</span>
+    </div>`;
+  }).join('');
+}
+
+function jumpToDate(dt){
+  currentActiveDate = dt;
+  sel_date.value = dt;
+  localStorage.setItem('dl_last_date_' + uid, dt);
+  save_banner.classList.add('hidden');
+  loadLogs();
+}
+
+function renderMeals(){
+  const meals = ['Kahvaltı','Öğle Yemeği','Akşam Yemeği','Aperatif / Diğer'];
+  let tCal=0, tP=0, tC=0, tF=0, tS=0;
+  myLogs.forEach(x=>{ tCal+=x.cal; tP+=x.p; tC+=x.c; tF+=x.f; tS+=x.s; });
+
+  rtaken.innerText = Math.round(tCal) + ' kcal';
+  const rem = Math.round(prof.cal - tCal);
+  rrem.innerText = (rem >= 0 ? rem : `+${Math.abs(rem)}`) + ' kcal';
+  rrem.style.color = rem >= 0 ? '#10b981' : '#ef4444';
+
+  mp.innerText = tP.toFixed(1) + 'g';
+  mc.innerText = tC.toFixed(1) + 'g';
+  mf.innerText = tF.toFixed(1) + 'g';
+  ms.innerText = tS.toFixed(1) + 'g';
+  mp_t.innerText = `Hedef: ${Math.round(prof.cal*0.25/4)}g`;
+  mc_t.innerText = `Hedef: ${Math.round(prof.cal*0.45/4)}g`;
+  mf_t.innerText = `Hedef: ${Math.round(prof.cal*0.30/9)}g`;
+  ms_t.innerText = `Limit: <${Math.round(prof.cal*0.10/4)}g`;
+
+  mgrid.innerHTML = meals.map(mn=>{
+    const items = myLogs.filter(x=>x.meal===mn);
+    const mCal = items.reduce((a,b)=>a+b.cal,0);
+    const rows = items.length
+      ? items.map(x=>`
+          <div class="mitem">
+            <div>
+              <b>${x.name}</b> <span style="color:var(--text-muted);font-size:12px">(${x.unit_txt})</span>
+              <div style="font-size:11px;color:var(--text-sub)">P:${x.p.toFixed(1)}g • K:${x.c.toFixed(1)}g • Y:${x.f.toFixed(1)}g</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px">
+              <b style="color:#10b981">${Math.round(x.cal)} kcal</b>
+              <button class="del sm" style="padding:4px 8px" onclick="delLog(${x.id})">✕</button>
+            </div>
+          </div>`).join('')
+      : `<div style="color:var(--text-muted);font-size:13px;padding:6px 0">Henüz besin eklenmedi.</div>`;
+    return `<div class="mcard"><div class="mhead"><b>${mn}</b><span style="color:#10b981;font-weight:800">${Math.round(mCal)} kcal</span></div>${rows}</div>`;
+  }).join('');
+}
+
+async function delLog(lid){
+  await api('/api/ldel',{uid, id:lid, dt:currentActiveDate || todayStr()});
+  await loadLogs();
+}
+
+function openProfileModal(){
+  const gTxt = prof.gl==='lose'?'Kilo Verme':(prof.gl==='gain'?'Kilo Alma':'Kilo Koruma');
+  prof_modal_body.innerHTML = `
+    <div class="pstat-grid">
+      <div class="pstat"><span>BOY</span><b>${prof.h} cm</b></div>
+      <div class="pstat"><span>KİLO</span><b>${prof.w} kg</b></div>
+      <div class="pstat"><span>YAŞ</span><b>${prof.a}</b></div>
+      <div class="pstat"><span>BRANŞ</span><b>${prof.pr}</b></div>
+      <div class="pstat"><span>HEDEF</span><b>${gTxt}</b></div>
+      <div class="pstat"><span>GÜNLÜK KALORİ</span><b style="color:#10b981">${prof.cal} kcal</b></div>
     </div>
+    <div style="font-size:13px;color:var(--text-sub)">Başlangıç Tarihi: <b>${formatTrDate(startDate)}</b> • Yolculuk Günü: <b>${journeyDay}. Gün</b></div>
+  `;
+  prof_modal.classList.remove('hidden');
+}
+function closeProfileModal(){ prof_modal.classList.add('hidden'); }
 
-    <div id="barcode-reader"></div>
+function openFlameHistoryModal(){
+  if(!flameHistory.length){
+    flame_modal_body.innerHTML = `<div style="text-align:center;color:var(--text-muted);padding:16px">Henüz kayıtlı gün yok.</div>`;
+  } else {
+    flame_modal_body.innerHTML = flameHistory.map(h=>`
+      <div class="hist-row ${h.lit?'lit':''}" style="cursor:pointer" onclick="closeFlameHistoryModal();jumpToDate('${h.dt}')">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <b>${h.lit?'🔥':'📅'} ${formatTrDate(h.dt)}</b>
+          <span style="color:#10b981;font-weight:800">${Math.round(h.cal)} kcal • ${h.water_ml} ml</span>
+        </div>
+        <div class="hist-foods">${(h.foods && h.foods.length)?h.foods.join(', '):'Sadece su kaydı'}</div>
+      </div>`).join('');
+  }
+  flame_modal.classList.remove('hidden');
+}
+function closeFlameHistoryModal(){ flame_modal.classList.add('hidden'); }
 
-    <div class="bc-row">
-      <input id="manual-barcode" class="bc-input" type="text" inputmode="numeric" placeholder="Barkod numarasını yaz...">
-      <button type="button" onclick="lookupBarcode(document.getElementById('manual-barcode').value)" class="bc-btn" style="background:#3b82f6;min-width:74px;">Bul</button>
+async function openWeeklyReportModal(){
+  report_modal.classList.remove('hidden');
+  await renderReportTab('week');
+}
+function closeWeeklyReportModal(){ report_modal.classList.add('hidden'); }
+
+async function renderReportTab(m){
+  rep_t1.classList.toggle('active', m==='week');
+  rep_t2.classList.toggle('active', m==='month');
+  report_modal_body.innerHTML = `<div style="text-align:center;padding:18px;color:var(--text-muted)">Yükleniyor...</div>`;
+  const r = await api('/api/weekly_report', {uid, mode:m});
+  const days = r.days || [];
+  const maxCal = Math.max(prof.cal + 300, ...days.map(d=>d.cal), 1);
+  const bars = days.map(d=>{
+    const hPct = Math.max(4, Math.round((d.cal/maxCal)*100));
+    const cls = d.lit?'lit':(d.cal>prof.cal+250?'over':'');
+    return `<div class="mbar ${cls}" style="height:${hPct}%" title="${formatTrDate(d.dt)}: ${Math.round(d.cal)} kcal"></div>`;
+  }).join('');
+  report_modal_body.innerHTML = `
+    <div class="pstat-grid">
+      <div class="pstat"><span>ORTALAMA KALORİ</span><b style="color:#3b82f6">${Math.round(r.avg_cal)} kcal</b></div>
+      <div class="pstat"><span>ORTALAMA PROTEİN</span><b style="color:#10b981">${r.avg_p} g</b></div>
+      <div class="pstat"><span>ORTALAMA SU</span><b style="color:#38bdf8">${Math.round(r.avg_water)} ml</b></div>
     </div>
+    <div class="mini-bars">${bars}</div>
+    <div style="font-size:12px;color:var(--text-muted);text-align:center">Yeşil: Hedefte • Kırmızı: Aşım • Mavi: Normal/Eksik</div>
+  `;
+}
 
-    <div id="barcode-status">Kamerayı barkoda normal mesafeden (20-30 cm) göster veya numarayı yaz.</div>
+/* ==================== GEMINI AI ASİSTAN ==================== */
+function toggleAiChat(){
+  ai_chat_box.classList.toggle('hidden');
+  if(!ai_chat_box.classList.contains('hidden')) setTimeout(()=>ai_inp.focus(), 80);
+}
+function askAiQuick(q){
+  ai_inp.value = q;
+  sendAiMsg();
+}
+async function sendAiMsg(){
+  const txt = ai_inp.value.trim();
+  if(!txt) return;
+  ai_inp.value = '';
+  const uDiv = document.createElement('div');
+  uDiv.className = 'ai-msg usr';
+  uDiv.innerText = txt;
+  ai_msgs.appendChild(uDiv);
 
-    <div id="bc-manual-form">
-      <div style="font-size:14px;font-weight:700;color:#fbbf24;margin-bottom:8px;">
-        ➕ Bu barkodu kendi veritabanına kaydet:
-      </div>
-      <input id="bc-name" class="bc-input" type="text" placeholder="Ürün adı (örn: Pirinç Unu)">
-      <div class="bc-grid">
-        <input id="bc-cal" class="bc-input" type="number" step="0.1" placeholder="Kalori (100g)">
-        <input id="bc-prot" class="bc-input" type="number" step="0.1" placeholder="Protein g (100g)">
-        <input id="bc-carb" class="bc-input" type="number" step="0.1" placeholder="Karbonhidrat g (100g)">
-        <input id="bc-fat" class="bc-input" type="number" step="0.1" placeholder="Yağ g (100g)">
-      </div>
-      <input id="bc-sugar" class="bc-input" type="number" step="0.1" placeholder="Şeker g (100g)" style="margin-top:8px;">
-      <button type="button" onclick="saveLocalBarcode()" class="bc-btn" style="background:#10b981;width:100%;margin-top:10px;">
-        💾 Kaydet ve Yediğim Besinlere Ekle
-      </button>
-    </div>
-  </div>
-</div>
+  const bDiv = document.createElement('div');
+  bDiv.className = 'ai-msg bot';
+  bDiv.innerText = 'Düşünüyorum...';
+  ai_msgs.appendChild(bDiv);
+  ai_msgs.scrollTop = ai_msgs.scrollHeight;
 
-<!-- Yapay Zeka Buton & Sohbet Kutusu -->
-<button type="button" id="dl-ai-fab" onclick="toggleAiChat()">🤖 AI Asistan</button>
-<div id="dl-ai-modal">
-  <div id="dl-ai-header">
-    <strong>🤖 DiyetLover AI Asistan</strong>
-    <button type="button" onclick="toggleAiChat()" style="background:#ef4444;color:#fff;border:none;border-radius:8px;padding:4px 10px;cursor:pointer;font-size:12px;">Kapat</button>
-  </div>
-  <div id="dl-ai-msgs">
-    <div class="ai-msg ai-bot">Merhaba! Ben DiyetLover AI. Bugünkü kalori, şeker, protein veya su durumuna bakıp anında öneri verebilirim. Aşağıdan soru sorabilirsin.</div>
-  </div>
-  <div id="dl-ai-quick">
-    <button type="button" class="ai-chip" onclick="askAiQuick('Bugünkü durumum nasıl?')">📊 Durum analizi</button>
-    <button type="button" class="ai-chip" onclick="askAiQuick('Akşam ne yiyebilirim?')">🍽️ Akşam önerisi</button>
-    <button type="button" class="ai-chip" onclick="askAiQuick('Tatlı krizi geldi')">🍫 Tatlı krizi</button>
-    <button type="button" class="ai-chip" onclick="askAiQuick('Çok kaçırdım ne yapayım?')">⚠️ Kaçamak telafisi</button>
-  </div>
-  <div id="dl-ai-input-row">
-    <input id="dl-ai-input" class="bc-input" type="text" placeholder="Bir şey sor..." onkeydown="if(event.key==='Enter')sendAiMsg()">
-    <button type="button" onclick="sendAiMsg()" class="bc-btn" style="background:#6366f1;">Gönder</button>
-  </div>
-</div>
-
-<script>
-  /* 1) KALICI HESAP & OTURUM YEDEĞİ */
-  (function setupPersistentAuth() {
-    try {
-      const AUTH_KEY = "diyetlover_saved_accounts";
-      const LAST_KEY = "diyetlover_last_user";
-      function loadSavedAccounts() {
-        try { return JSON.parse(localStorage.getItem(AUTH_KEY) || "{}"); } catch (e) { return {}; }
-      }
-      function saveAccount(user, pass) {
-        if (!user || !pass) return;
-        const all = loadSavedAccounts();
-        all[user] = pass;
-        localStorage.setItem(AUTH_KEY, JSON.stringify(all));
-        localStorage.setItem(LAST_KEY, JSON.stringify({ user, pass }));
-      }
-      document.addEventListener("click", function(e) {
-        const btn = e.target.closest("button");
-        if (!btn) return;
-        const txt = (btn.textContent || "").toLowerCase();
-        if (txt.includes("kayıt ol") || txt.includes("giriş yap")) {
-          const inputs = Array.from(document.querySelectorAll("input"));
-          const userInp = inputs.find(i => i.type === "text" && /kullanıcı|ad|user/i.test(i.placeholder || ""));
-          const passInp = inputs.find(i => i.type === "password");
-          if (userInp && passInp && userInp.value.trim() && passInp.value) {
-            saveAccount(userInp.value.trim(), passInp.value);
-          }
-        }
-      }, true);
-      window.addEventListener("load", function() {
-        try {
-          const last = JSON.parse(localStorage.getItem(LAST_KEY) || "null");
-          if (!last || !last.user) return;
-          const inputs = Array.from(document.querySelectorAll("input"));
-          const userInp = inputs.find(i => i.type === "text" && /kullanıcı|ad|user/i.test(i.placeholder || ""));
-          const passInp = inputs.find(i => i.type === "password");
-          if (userInp && passInp && !userInp.value) {
-            userInp.value = last.user;
-            passInp.value = last.pass;
-          }
-        } catch (e) {}
-      });
-    } catch (e) {}
-  })();
-
-  /* 2) ÇERÇEVESİZ MOBİL BARKOD OKUYUCU */
-  var html5QrCode = null;
-  var lastScannedCode = "";
-  var isScanning = false;
-
-  var DEFAULT_LOCAL_BARCODES = {
-    "8690526011223": { name: "Eti Burçak Klasik", cal: 451, prot: 7.4, carb: 64.2, fat: 17.5, sugar: 19.0 },
-    "8690504065104": { name: "Ülker Çizi Kraker", cal: 462, prot: 8.5, carb: 63.0, fat: 19.0, sugar: 4.5 }
-  };
-
-  function getLocalBarcodes() {
-    try {
-      var saved = JSON.parse(localStorage.getItem("diyetlover_barcodes") || "{}");
-      return Object.assign({}, DEFAULT_LOCAL_BARCODES, saved);
-    } catch (e) {
-      return Object.assign({}, DEFAULT_LOCAL_BARCODES);
-    }
-  }
-
-  function setLocalBarcode(code, item) {
-    try {
-      var saved = JSON.parse(localStorage.getItem("diyetlover_barcodes") || "{}");
-      saved[code] = item;
-      localStorage.setItem("diyetlover_barcodes", JSON.stringify(saved));
-    } catch (e) {}
-  }
-
-  function injectInlineBarcodeBtn() {
-    try {
-      var searchInput = document.querySelector('input[placeholder*="ara"], input[placeholder*="Ara"], input[type="search"]');
-      if (searchInput && !document.getElementById("open-barcode-btn")) {
-        var btn = document.createElement("button");
-        btn.id = "open-barcode-btn";
-        btn.type = "button";
-        btn.innerHTML = "📷 Barkod Okut (Otomatik Ekle)";
-        btn.onclick = openBarcodeScanner;
-        searchInput.parentNode.insertBefore(btn, searchInput);
-      }
-    } catch (e) {}
-  }
-  document.addEventListener("DOMContentLoaded", injectInlineBarcodeBtn);
-  window.addEventListener("load", injectInlineBarcodeBtn);
-
-  async function openBarcodeScanner() {
-    var modal = document.getElementById("barcode-modal");
-    var status = document.getElementById("barcode-status");
-    var form = document.getElementById("bc-manual-form");
-    modal.style.display = "flex";
-    form.style.display = "none";
-    status.textContent = "Kamera izni isteniyor...";
-
-    await stopScannerOnly();
-
-    if (typeof Html5Qrcode === "undefined") {
-      status.textContent = "Barkod kütüphanesi yüklenemedi. İnternet bağlantını kontrol et.";
-      return;
-    }
-
-    try {
-      html5QrCode = new Html5Qrcode("barcode-reader");
-      var config = {
-        fps: 20,
-        disableFlip: true,
-        experimentalFeatures: { useBarCodeDetectorIfSupported: true },
-        videoConstraints: {
-          facingMode: "environment",
-          focusMode: "continuous",
-          width: { ideal: 1280 },
-          height: { ideal: 720 }
-        }
-      };
-
-      isScanning = true;
-      await html5QrCode.start(
-        { facingMode: "environment" },
-        config,
-        function(decodedText) {
-          document.getElementById("manual-barcode").value = decodedText;
-          closeBarcodeScanner(true);
-          lookupBarcode(decodedText);
-        },
-        function() {}
-      );
-      status.textContent = "Kamera açık. Barkodu normal mesafeden (20-30 cm) göster.";
-    } catch (err) {
-      isScanning = false;
-      status.innerHTML = "<span style='color:#fbbf24;'>Kamera açılamadı.</span> Tarayıcıdan kamera izni verdiğinden emin ol veya barkodu elle yazıp <b>Bul</b>'a bas.";
-    }
-  }
-
-  async function stopScannerOnly() {
-    if (html5QrCode && isScanning) {
-      try { await html5QrCode.stop(); } catch (e) {}
-      try { html5QrCode.clear(); } catch (e) {}
-    }
-    html5QrCode = null;
-    isScanning = false;
-  }
-
-  function closeBarcodeScanner(keepModal) {
-    if (!keepModal) document.getElementById("barcode-modal").style.display = "none";
-    stopScannerOnly();
-  }
-
-  function autoAddFoodToMeal(p) {
-    try {
-      var searchInput = document.querySelector('input[placeholder*="ara"], input[placeholder*="Ara"], input[type="search"]');
-      if (searchInput) {
-        searchInput.value = p.name;
-        searchInput.dispatchEvent(new Event("input", { bubbles: true }));
-      }
-      setTimeout(function() {
-        var selects = Array.from(document.querySelectorAll("select"));
-        var foodSelect = selects.find(function(s) {
-          return Array.from(s.options).some(function(o) {
-            return o.text.toLowerCase().includes(p.name.toLowerCase());
-          });
-        });
-        if (foodSelect) {
-          var match = Array.from(foodSelect.options).find(function(o) {
-            return o.text.toLowerCase().includes(p.name.toLowerCase());
-          });
-          if (match) {
-            foodSelect.value = match.value;
-            foodSelect.dispatchEvent(new Event("change", { bubbles: true }));
-          }
-        }
-        var addBtn = Array.from(document.querySelectorAll("button")).find(function(b) {
-          return /besini listeye ekle|listeye ekle/i.test(b.textContent || "");
-        });
-        if (addBtn) addBtn.click();
-      }, 250);
-    } catch (e) {}
-  }
-
-  function showProductResult(code, p, sourceLabel) {
-    var status = document.getElementById("barcode-status");
-    document.getElementById("bc-manual-form").style.display = "none";
-    status.innerHTML =
-      '<div style="background:#0f172a;padding:12px;border-radius:10px;border:1px solid #10b981;">' +
-        '<strong style="color:#34d399;font-size:15px;">✅ ' + p.name + '</strong> <span style="font-size:11px;color:#94a3b8;">(' + sourceLabel + ')</span><br>' +
-        '<b>100g:</b> ' + p.cal + ' kcal | P: ' + p.prot + 'g | K: ' + p.carb + 'g | Y: ' + p.fat + 'g | Şeker: ' + p.sugar + 'g<br>' +
-        '<span style="color:#38bdf8;font-size:12px;">Yediğim besinlere eklendi...</span>' +
-      '</div>';
-    autoAddFoodToMeal(p);
-    setTimeout(function() { closeBarcodeScanner(false); }, 1400);
-  }
-
-  async function lookupBarcode(code) {
-    code = (code || "").trim();
-    if (!code) return;
-    lastScannedCode = code;
-
-    var modal = document.getElementById("barcode-modal");
-    var status = document.getElementById("barcode-status");
-    var form = document.getElementById("bc-manual-form");
-    modal.style.display = "flex";
-    form.style.display = "none";
-
-    var localDb = getLocalBarcodes();
-    if (localDb[code]) {
-      showProductResult(code, localDb[code], "Yerel Veritabanı");
-      return;
-    }
-
-    status.textContent = code + " aranıyor...";
-    var urls = [
-      "https://world.openfoodfacts.org/api/v2/product/" + encodeURIComponent(code) + ".json",
-      "https://tr.openfoodfacts.org/api/v0/product/" + encodeURIComponent(code) + ".json"
-    ];
-
-    for (var i = 0; i < urls.length; i++) {
-      try {
-        var res = await fetch(urls[i]);
-        var data = await res.json();
-        if (data.status === 1 && data.product) {
-          var pr = data.product;
-          var n = pr.nutriments || {};
-          var item = {
-            name: pr.product_name_tr || pr.product_name || ("Ürün " + code),
-            cal: Math.round((n["energy-kcal_100g"] || n["energy-kcal"] || 0) * 10) / 10,
-            prot: Math.round((n["proteins_100g"] || 0) * 10) / 10,
-            carb: Math.round((n["carbohydrates_100g"] || 0) * 10) / 10,
-            fat: Math.round((n["fat_100g"] || 0) * 10) / 10,
-            sugar: Math.round((n["sugars_100g"] || 0) * 10) / 10
-          };
-          setLocalBarcode(code, item);
-          showProductResult(code, item, "Open Food Facts → Kaydedildi");
-          return;
-        }
-      } catch (e) {}
-    }
-
-    status.innerHTML = '<span style="color:#fbbf24;"><b>' + code + '</b> veritabanında bulunamadı.</span> Aşağıdan bir kez kaydedersen artık hep otomatik gelir.';
-    form.style.display = "block";
-  }
-
-  function saveLocalBarcode() {
-    var code = (document.getElementById("manual-barcode").value || lastScannedCode || "").trim();
-    var name = document.getElementById("bc-name").value.trim();
-    if (!code || !name) {
-      alert("Barkod numarası ve ürün adı gerekli.");
-      return;
-    }
-    var item = {
-      name: name,
-      cal: parseFloat(document.getElementById("bc-cal").value) || 0,
-      prot: parseFloat(document.getElementById("bc-prot").value) || 0,
-      carb: parseFloat(document.getElementById("bc-carb").value) || 0,
-      fat: parseFloat(document.getElementById("bc-fat").value) || 0,
-      sugar: parseFloat(document.getElementById("bc-sugar").value) || 0
-    };
-    setLocalBarcode(code, item);
-    showProductResult(code, item, "Yerel Veritabanına Kaydedildi");
-  }
-
-  /* 3) YAPAY ZEKA ASİSTANI */
-  function readPageNumber(regex) {
-    var txt = document.body.innerText || "";
-    var m = txt.match(regex);
-    return m ? parseFloat(m[1].replace(",", ".")) : null;
-  }
-
-  function getLiveStats() {
-    return {
-      targetCal: readPageNumber(/GÜNLÜK HEDEF\s*([\d.,]+)\s*kcal/i),
-      eatenCal: readPageNumber(/ALINAN KALORİ\s*([\d.,]+)\s*kcal/i),
-      leftCal: readPageNumber(/KALAN KALORİ\s*(-?[\d.,]+)\s*kcal/i),
-      waterMl: readPageNumber(/(\d+)\s*ml\s*Hedef:/i)
-    };
-  }
-
-  function buildAiAnalysis() {
-    var s = getLiveStats();
-    var alerts = [];
-    if (s.leftCal !== null && s.leftCal < 0) {
-      alerts.push("⚠️ Günlük kalori hedefini " + Math.abs(Math.round(s.leftCal)) + " kcal aştın. Yarın dengelemek için 30 dk yürüyüş yapıp akşamı hafif tutabilirsin.");
-    } else if (s.leftCal !== null) {
-      alerts.push("✅ Günlük hedefine göre " + Math.round(s.leftCal) + " kcal hakkın kaldı.");
-    }
-    if (s.waterMl !== null && s.waterMl < 1200) {
-      alerts.push("💧 Su tüketimin şu an " + s.waterMl + " ml. En az 2–3 bardak daha su içmen önerilir.");
-    }
-    return alerts.length ? alerts.join(" ") : "Şu an günlük verilerin dengeli görünüyor. Düzenli su içmeye ve protein almaya devam et.";
-  }
-
-  function toggleAiChat() {
-    var m = document.getElementById("dl-ai-modal");
-    var opening = m.style.display !== "flex";
-    m.style.display = opening ? "flex" : "none";
-    if (opening) {
-      var msgs = document.getElementById("dl-ai-msgs");
-      if (!msgs.dataset.analyzed) {
-        appendAiMsg(buildAiAnalysis(), "bot", true);
-        msgs.dataset.analyzed = "1";
-      }
-    }
-  }
-
-  function appendAiMsg(text, who, isAlert) {
-    var msgs = document.getElementById("dl-ai-msgs");
-    var div = document.createElement("div");
-    div.className = "ai-msg " + (who === "user" ? "ai-user" : (isAlert ? "ai-bot ai-alert" : "ai-bot"));
-    div.textContent = text;
-    msgs.appendChild(div);
-    msgs.scrollTop = msgs.scrollHeight;
-  }
-
-  function generateAiReply(q) {
-    var t = q.toLowerCase();
-    var s = getLiveStats();
-    if (t.includes("durum") || t.includes("analiz") || t.includes("kaldı") || t.includes("kalori")) {
-      return buildAiAnalysis();
-    }
-    if (t.includes("akşam") || t.includes("yemek") || t.includes("ne yiy")) {
-      if (s.leftCal !== null && s.leftCal < 350) {
-        return "Kalori hakkın az kalmış. 150g ızgara tavuk göğsü + bol yeşillikli salata (yaklaşık 260 kcal) ideal olur.";
-      }
-      return "Dengeli bir akşam öğünü için 200g ızgara tavuk/köfte + 4 yemek kaşığı bulgur pilavı + yoğurt tercih edebilirsin.";
-    }
-    if (t.includes("tatlı") || t.includes("şeker") || t.includes("kriz")) {
-      return "Tatlı krizinde önce 1 büyük bardak su iç ve 10 dk bekle. Geçmezse 1 kase tarçınlı yoğurt + 10 adet badem veya 1 adet muz çok iyi bir alternatiftir.";
-    }
-    if (t.includes("kaçır") || t.includes("abart") || t.includes("fazla")) {
-      return "Hiç moralini bozma, tek bir öğün sonucu değiştirmez. Öğün atlama; sadece sonraki öğünde protein ve sebzeye odaklanıp su tüketimini artır.";
-    }
-    if (t.includes("su")) {
-      return s.waterMl !== null
-        ? "Bugün " + s.waterMl + " ml su içtin. Her öğünden önce 1 bardak su eklemek hedefe ulaşmanı kolaylaştırır."
-        : "Günde ortalama 2.5–3 litre su içmek metabolizmanı ve tokluk hissini destekler.";
-    }
-    return buildAiAnalysis() + " Daha spesifik olarak 'akşam ne yiyeyim', 'tatlı krizi' veya 'kaçamak telafisi' yazabilirsin.";
-  }
-
-  function askAiQuick(text) {
-    appendAiMsg(text, "user");
-    setTimeout(function() { appendAiMsg(generateAiReply(text), "bot"); }, 250);
-  }
-
-  function sendAiMsg() {
-    var inp = document.getElementById("dl-ai-input");
-    var text = (inp.value || "").trim();
-    if (!text) return;
-    inp.value = "";
-    appendAiMsg(text, "user");
-    setTimeout(function() { appendAiMsg(generateAiReply(text), "bot"); }, 250);
-  }
-</script>
-</body></html>"""
+  const r = await api('/api/ai_chat', { uid, dt: currentActiveDate || todayStr(), msg: txt });
+  bDiv.innerText = r.reply || 'Şu an yanıt verilemiyor.';
+  ai_msgs.scrollTop = ai_msgs.scrollHeight;
+}
+</script></body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
+    def log_message(self, fmt, *args):
+        pass
+
     def do_GET(self):
-        parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/api/admin_backup":
-            qs = urllib.parse.parse_qs(parsed.query)
+        if self.path.startswith("/api/admin_backup"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             tok = (qs.get("token") or [""])[0]
-            if tok != hp("ADMIN_SESSION_" + ADMIN_PASS):
-                self.send_response(403); self.end_headers(); return
+            if tok != hp(ADMIN_PASS):
+                self.send_response(403); self.end_headers()
+                self.wfile.write(b"Yetkisiz")
+                return
             with DB_LOCK:
                 raw = json.dumps(load_json_db(), ensure_ascii=False, indent=2).encode("utf-8")
             self.send_response(200)
@@ -2286,255 +2533,413 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         self.send_response(200)
-        self.send_header("Content-type","text/html; charset=utf-8")
+        self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
         self.wfile.write(HTML.encode("utf-8"))
 
     def do_POST(self):
-        d = json.loads(self.rfile.read(int(self.headers.get("Content-Length",0))) or "{}")
+        ln = int(self.headers.get("Content-Length", 0))
+        d = json.loads(self.rfile.read(ln).decode("utf-8") or "{}")
         res = {}
-        dt = d.get("dt") or date.today().isoformat()
-
-        if self.path == "/api/search_online":
-            res = {"items": search_online_foods(d.get("q",""))}
-            self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(res, ensure_ascii=False).encode("utf-8"))
-            return
 
         if self.path == "/api/admin_login":
-            if d.get("password") == ADMIN_PASS:
-                res = {"ok": True, "token": hp("ADMIN_SESSION_" + ADMIN_PASS)}
+            if d.get("pass") == ADMIN_PASS:
+                res = {"ok": True, "token": hp(ADMIN_PASS)}
             else:
                 res = {"err": "Hatalı yönetici şifresi!"}
-            self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(res, ensure_ascii=False).encode("utf-8"))
-            return
 
-        with DB_LOCK:
-            data = load_json_db()
-            uid_str = str(d.get("uid") or d.get("id") or "")
-
-            if self.path == "/api/admin_note":
-                if d.get("token") != hp("ADMIN_SESSION_" + ADMIN_PASS):
-                    res = {"err": "Yetkisiz erişim!"}
-                else:
-                    data.setdefault("coach_notes", {})[str(d.get("student_id"))] = d.get("note", "").strip()
-                    save_json_db(data)
-                    res = {"ok": True}
-
-            elif self.path == "/api/admin_overview":
-                if d.get("token") != hp("ADMIN_SESSION_" + ADMIN_PASS):
-                    res = {"err": "Yetkisiz erişim! Lütfen tekrar yönetici girişi yapın."}
-                else:
-                    students_out = []
+        elif self.path == "/api/admin_overview":
+            if d.get("token") != hp(ADMIN_PASS):
+                res = {"err": "Yetkisiz erişim!"}
+            else:
+                dt = d.get("date") or date.today().isoformat()
+                with DB_LOCK:
+                    data = load_json_db()
+                    students = []
                     for u in data["users"]:
-                        s_id_str = str(u["id"])
-                        user_days = data["days"].get(s_id_str, {})
-                        d_rec = user_days.get(dt, {})
-                        meals_rec = d_rec.get("meals", [])
-
-                        cal_taken = round(sum(m.get("cal", 0) for m in meals_rec), 1)
-                        p_taken = round(sum(m.get("p", 0) for m in meals_rec), 1)
-                        c_taken = round(sum(m.get("c", 0) for m in meals_rec), 1)
-                        f_taken = round(sum(m.get("f", 0) for m in meals_rec), 1)
-                        water_ml = d_rec.get("water_ml", 0)
-
-                        w_list = data["weights"].get(s_id_str, [])
-                        sorted_w = sorted(w_list, key=lambda x: x["dt"], reverse=True)
-                        cur_w = sorted_w[0]["w"] if sorted_w else u.get("w")
-                        w_diff = round(sorted_w[0]["w"] - sorted_w[-1]["w"], 1) if len(sorted_w) >= 2 else None
-
-                        cal_target = u.get("cal") or 0
-                        total_flames = sum(1 for _, dv in user_days.items() if is_flame_earned(sum(x.get("cal", 0) for x in dv.get("meals", [])), cal_target))
-
-                        students_out.append({
-                            "id": u["id"], "username": u["username"], "h": u.get("h"), "age": u.get("age"),
-                            "prof": u.get("prof"), "goal": u.get("goal"), "cal_target": cal_target,
-                            "cal_taken": cal_taken, "p_taken": p_taken, "c_taken": c_taken, "f_taken": f_taken,
-                            "water_ml": water_ml, "current_weight": cur_w, "weight_diff": w_diff,
-                            "flame_today": is_flame_earned(cal_taken, cal_target), "total_flames": total_flames,
-                            "meals": meals_rec, "weight_history": sorted_w[:15],
-                            "coach_note": data.get("coach_notes", {}).get(s_id_str, "")
+                        uid_s = str(u["id"])
+                        p = u.get("profile") or {}
+                        day_obj = data["days"].get(uid_s, {}).get(dt, {"meals": [], "water_ml": 0})
+                        meals = day_obj.get("meals", [])
+                        cal_t = round(sum(m["cal"] for m in meals), 1)
+                        tp = round(sum(m["p"] for m in meals), 1)
+                        tc = round(sum(m["c"] for m in meals), 1)
+                        tf = round(sum(m["f"] for m in meals), 1)
+                        w_ml = day_obj.get("water_ml", 0)
+                        w_list = data["weights"].get(uid_s, [])
+                        cur_w = w_list[-1]["w"] if w_list else p.get("w", 0)
+                        start_w = w_list[0]["w"] if w_list else p.get("w", 0)
+                        st24 = check_and_touch_24h_streak(data, uid_s, touch=False)
+                        students.append({
+                            "id": u["id"],
+                            "username": u["u"],
+                            "program": p.get("pr", "Standart"),
+                            "goal": p.get("gl", "maintain"),
+                            "cur_weight": cur_w,
+                            "start_weight": start_w,
+                            "cal_taken": cal_t,
+                            "cal_target": p.get("cal", 2000),
+                            "p": tp, "c": tc, "f": tf,
+                            "water_ml": w_ml,
+                            "water_goal": round(cur_w * 35),
+                            "meal_count": len(meals),
+                            "flame_ok": is_flame_earned(cal_t, p.get("cal", 2000)),
+                            "start_date": u.get("start_date", dt),
+                            "streak_count": st24["streak_count"],
+                            "streak_expired": st24["expired"],
                         })
-                    res = {"students": students_out}
+                    res = {"students": students}
 
-            elif self.path == "/api/reg":
-                uname_in = d["u"].strip()
-                if any(u["username"].lower() == uname_in.lower() for u in data["users"]):
-                    res = {"err": "Kullanıcı adı alınmış"}
-                else:
-                    new_id = max([u["id"] for u in data["users"]], default=0) + 1
-                    data["users"].append({
-                        "id": new_id, "username": uname_in, "pass": hp(d["p"]),
-                        "w": None, "h": None, "age": None, "gender": None,
-                        "act": None, "prof": None, "goal": None, "bmr": None, "cal": None
-                    })
-                    st24 = check_and_touch_24h_streak(data, str(new_id), touch=True)
-                    save_json_db(data)
-                    res = {"id": new_id, "u": uname_in, "streak24": st24}
-
-            elif self.path == "/api/login":
-                uname_in = d["u"].strip()
-                pass_h = hp(d["p"])
-                user = next((u for u in data["users"] if u["username"] == uname_in and u["pass"] == pass_h), None)
-                if user:
-                    st24 = check_and_touch_24h_streak(data, str(user["id"]), touch=True)
-                    save_json_db(data)
-                    prof_obj = {
-                        "w": user["w"], "h": user["h"], "a": user["age"],
-                        "pr": user["prof"], "gl": user["goal"], "bmr": user["bmr"], "cal": user["cal"]
-                    } if user.get("w") else None
-                    res = {"id": user["id"], "u": user["username"], "streak24": st24, "prof": prof_obj}
-                else:
-                    res = {"err": "Hatalı giriş"}
-
-            elif self.path == "/api/prof":
-                try:
-                    w_val = float(d["w"]); h_val = float(d["h"]); a_val = int(d["a"])
-                    bmr, cal = calc(w_val, h_val, a_val, d["g"], float(d["act"]), d["gl"])
-                    user = next((u for u in data["users"] if u["id"] == d["id"]), None)
-                    if user:
-                        user.update({"w": w_val, "h": h_val, "age": a_val, "gender": d["g"], "act": d["act"], "prof": d["pr"], "goal": d["gl"], "bmr": bmr, "cal": cal})
-                        data["weights"].setdefault(str(d["id"]), []).append({"w": w_val, "dt": date.today().isoformat()})
-                        save_json_db(data)
-                        res = {"prof": {"w": w_val, "h": h_val, "a": a_val, "pr": d["pr"], "gl": d["gl"], "bmr": bmr, "cal": cal}}
+        elif self.path == "/api/admin_student_detail":
+            if d.get("token") != hp(ADMIN_PASS):
+                res = {"err": "Yetkisiz erişim!"}
+            else:
+                uid_s = str(d.get("uid"))
+                dt = d.get("date") or date.today().isoformat()
+                with DB_LOCK:
+                    data = load_json_db()
+                    u = next((x for x in data["users"] if str(x["id"]) == uid_s), None)
+                    if not u:
+                        res = {"err": "Öğrenci bulunamadı."}
                     else:
-                        res = {"err": "Kullanıcı bulunamadı"}
-                except Exception:
-                    res = {"err": "Sayısal değerleri doğru girin"}
+                        p = u.get("profile") or {}
+                        day_obj = data["days"].get(uid_s, {}).get(dt, {"meals": [], "water_ml": 0})
+                        meals = day_obj.get("meals", [])
+                        w_list = sorted(data["weights"].get(uid_s, []), key=lambda x: x["dt"], reverse=True)
+                        cur_w = w_list[0]["w"] if w_list else p.get("w", 0)
+                        res = {
+                            "student": {
+                                "id": u["id"], "username": u["u"],
+                                "cur_weight": cur_w, "cal_target": p.get("cal", 2000)
+                            },
+                            "meals": meals,
+                            "cal_taken": round(sum(m["cal"] for m in meals), 1),
+                            "water_ml": day_obj.get("water_ml", 0),
+                            "weights": w_list,
+                            "coach_note": data["coach_notes"].get(uid_s, "")
+                        }
 
-            elif self.path == "/api/foods":
-                res = {"foods": sorted(data["foods"], key=lambda x: norm_tr(x["name"]))}
+        elif self.path == "/api/admin_set_note":
+            if d.get("token") != hp(ADMIN_PASS):
+                res = {"err": "Yetkisiz erişim!"}
+            else:
+                with DB_LOCK:
+                    data = load_json_db()
+                    data["coach_notes"][str(d["uid"])] = str(d.get("note", "")).strip()
+                    save_json_db(data)
+                res = {"ok": True}
 
-            elif self.path == "/api/fadd":
-                fname = d["name"].strip()
-                existing = next((f for f in data["foods"] if norm_tr(f["name"]) == norm_tr(fname)), None)
-                if existing:
-                    existing.update({"name": fname, "cal": d["cal"], "p": d["p"], "c": d["c"], "f": d["f"], "s": d["s"]})
+        elif self.path == "/api/admin_delete_user":
+            if d.get("token") != hp(ADMIN_PASS):
+                res = {"err": "Yetkisiz erişim!"}
+            else:
+                uid_s = str(d.get("uid"))
+                with DB_LOCK:
+                    data = load_json_db()
+                    data["users"] = [x for x in data["users"] if str(x["id"]) != uid_s]
+                    data["days"].pop(uid_s, None)
+                    data["weights"].pop(uid_s, None)
+                    data["streak_state"].pop(uid_s, None)
+                    data["coach_notes"].pop(uid_s, None)
+                    save_json_db(data)
+                res = {"ok": True}
+
+        elif self.path == "/api/register":
+            uname = (d.get("u") or "").strip()
+            pw = d.get("p") or ""
+            if not uname or not pw:
+                res = {"err": "Kullanıcı adı ve şifre gerekli."}
+            else:
+                with DB_LOCK:
+                    data = load_json_db()
+                    if any(norm_tr(x["u"]) == norm_tr(uname) for x in data["users"]):
+                        res = {"err": "Bu kullanıcı adı zaten alınmış."}
+                    else:
+                        new_id = max([x["id"] for x in data["users"]], default=0) + 1
+                        data["users"].append({
+                            "id": new_id, "u": uname, "p": hp(pw),
+                            "profile": None, "start_date": date.today().isoformat()
+                        })
+                        save_json_db(data)
+                        res = {"uid": new_id}
+
+        elif self.path == "/api/login":
+            uname = (d.get("u") or "").strip()
+            pw = d.get("p") or ""
+            with DB_LOCK:
+                data = load_json_db()
+                u = next((x for x in data["users"] if norm_tr(x["u"]) == norm_tr(uname) and x["p"] == hp(pw)), None)
+                if not u:
+                    res = {"err": "Kullanıcı adı veya şifre hatalı."}
                 else:
-                    new_fid = max([f["id"] for f in data["foods"]], default=0) + 1
-                    data["foods"].append({"id": new_fid, "name": fname, "cal": d["cal"], "p": d["p"], "c": d["c"], "f": d["f"], "s": d["s"]})
-                save_json_db(data)
-                res = {"ok": True}
+                    check_and_touch_24h_streak(data, str(u["id"]), touch=True)
+                    save_json_db(data)
+                    res = {"uid": u["id"], "u": u["u"], "profile": u.get("profile")}
 
-            elif self.path == "/api/day_save":
-                day_obj = get_user_day(data, uid_str, dt)
-                meals_list = []
-                for idx_m, it in enumerate(d.get("items", [])):
-                    g_val = float(it["g"]); r = g_val / 100.0
-                    meals_list.append({
-                        "id": it.get("id") or (idx_m + 1), "name": it["fname"],
-                        "cal100": float(it["cal100"]), "p100": float(it["p100"]),
-                        "c100": float(it["c100"]), "f100": float(it["f100"]), "s100": float(it["s100"]),
-                        "mtype": it["mtype"], "g": g_val,
-                        "cal": round(float(it["cal100"]) * r, 2), "p": round(float(it["p100"]) * r, 2),
-                        "c": round(float(it["c100"]) * r, 2), "f": round(float(it["f100"]) * r, 2),
-                        "s": round(float(it["s100"]) * r, 2)
+        elif self.path == "/api/prof":
+            bmr, cal = calc(float(d["w"]), float(d["h"]), int(d["a"]), d["g"], float(d["act"]), d["gl"])
+            prof = {
+                "w": float(d["w"]), "h": float(d["h"]), "a": int(d["a"]),
+                "g": d["g"], "act": float(d["act"]), "pr": d["pr"], "gl": d["gl"],
+                "bmr": bmr, "cal": cal
+            }
+            with DB_LOCK:
+                data = load_json_db()
+                uid_s = str(d["uid"])
+                u = next((x for x in data["users"] if str(x["id"]) == uid_s), None)
+                if not u:
+                    res = {"err": "Kullanıcı bulunamadı."}
+                else:
+                    u["profile"] = prof
+                    wl = data["weights"].setdefault(uid_s, [])
+                    td = date.today().isoformat()
+                    if not wl:
+                        wl.append({"dt": td, "w": prof["w"]})
+                    save_json_db(data)
+                    res = {"profile": prof}
+
+        elif self.path == "/api/foods":
+            with DB_LOCK:
+                data = load_json_db()
+                res = {"foods": data["foods"]}
+
+        elif self.path == "/api/search_online":
+            res = {"items": search_online_foods(d.get("q", ""))}
+
+        elif self.path == "/api/barcode":
+            found = lookup_barcode_food(d.get("code", ""))
+            res = {"found": bool(found), "food": found}
+
+        elif self.path == "/api/fadd":
+            with DB_LOCK:
+                data = load_json_db()
+                nm = str(d.get("name", "")).strip()
+                bc = str(d.get("barcode", "")).strip()
+                nk = norm_tr(nm)
+                existing = next((x for x in data["foods"] if norm_tr(x["name"]) == nk), None)
+                if existing:
+                    if bc:
+                        existing["barcode"] = bc
+                else:
+                    new_fid = max([x["id"] for x in data["foods"]], default=0) + 1
+                    data["foods"].append({
+                        "id": new_fid,
+                        "name": nm,
+                        "cal": round(float(d.get("cal", 0)), 1),
+                        "p": round(float(d.get("p", 0)), 1),
+                        "c": round(float(d.get("c", 0)), 1),
+                        "f": round(float(d.get("f", 0)), 1),
+                        "s": round(float(d.get("s", 0)), 1),
+                        "barcode": bc,
                     })
-                day_obj.update({
-                    "date": dt, "meals": meals_list, "water_ml": int(d.get("ml", 0)),
-                    "total_cal": round(sum(m["cal"] for m in meals_list), 1),
-                    "total_p": round(sum(m["p"] for m in meals_list), 1),
-                    "total_c": round(sum(m["c"] for m in meals_list), 1),
-                    "total_f": round(sum(m["f"] for m in meals_list), 1)
-                })
-                st24 = check_and_touch_24h_streak(data, uid_str, touch=True)
                 save_json_db(data)
-                res = {"ok": True, "streak24": st24}
+            res = {"ok": True}
 
-            elif self.path == "/api/mtoday":
-                res = {"logs": get_user_day(data, uid_str, dt).get("meals", [])}
-
-            elif self.path == "/api/water_get":
-                res = {"ml": get_user_day(data, uid_str, dt).get("water_ml", 0)}
-
-            elif self.path == "/api/water_set":
-                get_user_day(data, uid_str, dt)["water_ml"] = int(d.get("ml", 0))
-                st24 = check_and_touch_24h_streak(data, uid_str, touch=True)
-                save_json_db(data)
-                res = {"ok": True, "streak24": st24}
-
-            elif self.path == "/api/weight_add":
-                w_val = float(d["w"])
-                data["weights"].setdefault(uid_str, []).append({"w": w_val, "dt": dt})
-                user = next((u for u in data["users"] if str(u["id"]) == uid_str), None)
-                if user: user["w"] = w_val
-                save_json_db(data)
-                res = {"ok": True}
-
-            elif self.path == "/api/weight_list":
-                res = {"weights": sorted(data["weights"].get(uid_str, []), key=lambda x: x["dt"], reverse=True)[:15]}
-
-            elif self.path == "/api/weekly":
-                user = next((u for u in data["users"] if str(u["id"]) == uid_str), None)
-                cal_target = float(d.get("cal_target") or (user["cal"] if user and user.get("cal") else 2000))
-                st24 = check_and_touch_24h_streak(data, uid_str, touch=False)
-
-                user_days = data["days"].get(uid_str, {})
-                active_dates = [k for k, v in user_days.items() if v.get("meals") or (v.get("water_ml", 0) > 0)]
-                base_str = d.get("base_dt") or date.today().isoformat()
-                if active_dates and min(active_dates) < base_str:
-                    base_str = min(active_dates)
-
-                base_d = date.fromisoformat(base_str)
-                cur_d_obj = date.fromisoformat(dt)
-                if cur_d_obj < base_d: base_d = cur_d_obj
-
-                journey_day = (cur_d_obj - base_d).days + 1
-                window_offset = ((journey_day - 1) // 7) * 7
-
-                days = []
-                for idx_slot in range(7):
-                    step_num = window_offset + idx_slot + 1
-                    slot_dt = (base_d + timedelta(days=step_num - 1)).isoformat()
-                    d_rec = user_days.get(slot_dt, {})
-                    meals_rec = d_rec.get("meals", [])
-                    cal_val = round(sum(m.get("cal", 0) for m in meals_rec), 1)
-                    days.append({
-                        "step": step_num, "dt": slot_dt,
-                        "lit": is_flame_earned(cal_val, cal_target),
-                        "over": cal_val > (cal_target + 250),
-                        "cal": cal_val,
-                        "p": round(sum(m.get("p", 0) for m in meals_rec), 1),
-                        "c": round(sum(m.get("c", 0) for m in meals_rec), 1),
-                        "f": round(sum(m.get("f", 0) for m in meals_rec), 1),
-                        "ml": d_rec.get("water_ml", 0),
-                        "foods": [f"{m.get('name')} ({m.get('g')}g)" for m in meals_rec]
+        elif self.path == "/api/ladd":
+            with DB_LOCK:
+                data = load_json_db()
+                uid_s = str(d["uid"])
+                dt = d.get("dt") or date.today().isoformat()
+                fid = int(d["fid"])
+                g = float(d["g"])
+                food = next((x for x in data["foods"] if x["id"] == fid), None)
+                if food:
+                    day_obj = get_user_day(data, uid_s, dt)
+                    k = g / 100.0
+                    new_lid = max([m["id"] for m in day_obj["meals"]], default=0) + 1
+                    day_obj["meals"].append({
+                        "id": new_lid, "meal": d["meal"], "fid": fid,
+                        "name": food["name"], "g": g, "unit_txt": d.get("unit_txt", f"{int(g)}g"),
+                        "cal": round(food["cal"] * k, 1),
+                        "p": round(food["p"] * k, 1),
+                        "c": round(food["c"] * k, 1),
+                        "f": round(food["f"] * k, 1),
+                        "s": round(food["s"] * k, 1),
                     })
+                    check_and_touch_24h_streak(data, uid_s, touch=True)
+                    save_json_db(data)
+            res = {"ok": True}
 
-                history = []
-                food_counter = Counter()
-                for h_dt in sorted(active_dates, reverse=True):
-                    d_rec = user_days.get(h_dt, {})
-                    meals_rec = d_rec.get("meals", [])
-                    for m in meals_rec:
-                        cn = m.get("name", "").split(" [")[0].strip()
-                        if cn: food_counter[cn] += 1
-                    cal_val = round(sum(m.get("cal", 0) for m in meals_rec), 1)
-                    history.append({
-                        "dt": h_dt,
-                        "lit": is_flame_earned(cal_val, cal_target),
-                        "over": cal_val > (cal_target + 250),
-                        "cal": cal_val,
-                        "p": round(sum(m.get("p", 0) for m in meals_rec), 1),
-                        "c": round(sum(m.get("c", 0) for m in meals_rec), 1),
-                        "f": round(sum(m.get("f", 0) for m in meals_rec), 1),
-                        "ml": d_rec.get("water_ml", 0),
-                        "foods": [f"{m.get('name')} ({m.get('g')}g)" for m in meals_rec]
-                    })
+        elif self.path == "/api/ldel":
+            with DB_LOCK:
+                data = load_json_db()
+                day_obj = get_user_day(data, str(d["uid"]), d.get("dt") or date.today().isoformat())
+                day_obj["meals"] = [m for m in day_obj["meals"] if m["id"] != int(d["id"])]
+                save_json_db(data)
+            res = {"ok": True}
 
+        elif self.path == "/api/water":
+            with DB_LOCK:
+                data = load_json_db()
+                day_obj = get_user_day(data, str(d["uid"]), d.get("dt") or date.today().isoformat())
+                day_obj["water_ml"] = max(0, day_obj.get("water_ml", 0) + int(d.get("delta", 0)))
+                save_json_db(data)
+            res = {"ok": True}
+
+        elif self.path == "/api/weight_log":
+            with DB_LOCK:
+                data = load_json_db()
+                uid_s = str(d["uid"])
+                dt = d.get("dt") or date.today().isoformat()
+                w_val = round(float(d["w"]), 1)
+                wl = data["weights"].setdefault(uid_s, [])
+                existing = next((x for x in wl if x["dt"] == dt), None)
+                if existing:
+                    existing["w"] = w_val
+                else:
+                    wl.append({"dt": dt, "w": w_val})
+                u = next((x for x in data["users"] if str(x["id"]) == uid_s), None)
+                if u and u.get("profile"):
+                    u["profile"]["w"] = w_val
+                save_json_db(data)
+            res = {"ok": True}
+
+        elif self.path == "/api/save_day":
+            with DB_LOCK:
+                data = load_json_db()
+                day_obj = get_user_day(data, str(d["uid"]), d.get("date") or date.today().isoformat())
+                save_json_db(data)
+                meals = day_obj.get("meals", [])
                 res = {
-                    "days": days, "history": history,
-                    "frequent_foods": [name for name, _ in food_counter.most_common(6)],
-                    "journey_day": journey_day, "streak24": st24,
-                    "coach_note": data.get("coach_notes", {}).get(uid_str, "")
+                    "ok": True,
+                    "cal": sum(m["cal"] for m in meals),
+                    "meal_count": len(meals),
+                    "water_ml": day_obj.get("water_ml", 0),
                 }
 
+        elif self.path == "/api/logs":
+            with DB_LOCK:
+                data = load_json_db()
+                uid_s = str(d["uid"])
+                dt = d.get("dt") or date.today().isoformat()
+                u = next((x for x in data["users"] if str(x["id"]) == uid_s), None)
+                p = (u.get("profile") if u else None) or {"cal": 2000}
+                cal_target = p.get("cal", 2000)
+                day_obj = get_user_day(data, uid_s, dt)
+                user_days = data["days"].get(uid_s, {})
+
+                day_names = ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"]
+                cur_d = date.fromisoformat(dt)
+                streak = []
+                for i in range(6, -1, -1):
+                    dd = cur_d - timedelta(days=i)
+                    dds = dd.isoformat()
+                    dd_obj = user_days.get(dds, {"meals": []})
+                    c_sum = sum(m["cal"] for m in dd_obj.get("meals", []))
+                    streak.append({
+                        "dt": dds,
+                        "dnum": dd.day,
+                        "dname": day_names[dd.weekday()],
+                        "cal": round(c_sum, 1),
+                        "lit": is_flame_earned(c_sum, cal_target),
+                        "over": c_sum > cal_target + 250,
+                    })
+
+                flame_history = []
+                food_counter = Counter()
+                for dds in sorted(user_days.keys(), reverse=True):
+                    dd_obj = user_days[dds]
+                    meals = dd_obj.get("meals", [])
+                    w_ml = dd_obj.get("water_ml", 0)
+                    if not meals and w_ml <= 0:
+                        continue
+                    c_sum = sum(m["cal"] for m in meals)
+                    for m in meals:
+                        food_counter[(m["fid"], m["name"])] += 1
+                    flame_history.append({
+                        "dt": dds,
+                        "cal": round(c_sum, 1),
+                        "water_ml": w_ml,
+                        "lit": is_flame_earned(c_sum, cal_target),
+                        "foods": [m["name"] for m in meals[:5]],
+                    })
+
+                frequent_foods = [{"id": k[0], "name": k[1]} for k, _ in food_counter.most_common(5)]
+                wl = sorted(data["weights"].get(uid_s, []), key=lambda x: x["dt"], reverse=True)
+                start_dt = (u.get("start_date") if u else None) or dt
+                j_day = max(1, (cur_d - date.fromisoformat(start_dt)).days + 1)
+                st24 = check_and_touch_24h_streak(data, uid_s, touch=False)
+
+                res = {
+                    "logs": day_obj["meals"],
+                    "water_ml": day_obj["water_ml"],
+                    "streak": streak,
+                    "flame_history": flame_history,
+                    "frequent_foods": frequent_foods,
+                    "weights": wl,
+                    "journey_day": j_day,
+                    "start_date": start_dt,
+                    "streak_24h": st24,
+                    "coach_note": data["coach_notes"].get(uid_s, ""),
+                }
+
+        elif self.path == "/api/weekly_report":
+            with DB_LOCK:
+                data = load_json_db()
+                uid_s = str(d["uid"])
+                n_days = 30 if d.get("mode") == "month" else 7
+                u = next((x for x in data["users"] if str(x["id"]) == uid_s), None)
+                cal_target = ((u.get("profile") if u else None) or {}).get("cal", 2000)
+                user_days = data["days"].get(uid_s, {})
+                today_d = date.today()
+                out = []
+                for i in range(n_days - 1, -1, -1):
+                    dds = (today_d - timedelta(days=i)).isoformat()
+                    dd_obj = user_days.get(dds, {"meals": [], "water_ml": 0})
+                    meals = dd_obj.get("meals", [])
+                    c_sum = sum(m["cal"] for m in meals)
+                    out.append({
+                        "dt": dds,
+                        "cal": round(c_sum, 1),
+                        "p": round(sum(m["p"] for m in meals), 1),
+                        "c": round(sum(m["c"] for m in meals), 1),
+                        "f": round(sum(m["f"] for m in meals), 1),
+                        "water_ml": dd_obj.get("water_ml", 0),
+                        "meal_count": len(meals),
+                        "lit": is_flame_earned(c_sum, cal_target),
+                    })
+                active = [x for x in out if x["cal"] > 0]
+                res = {
+                    "days": out,
+                    "avg_cal": round(sum(x["cal"] for x in active) / len(active), 1) if active else 0,
+                    "avg_p": round(sum(x["p"] for x in active) / len(active), 1) if active else 0,
+                    "avg_water": round(sum(x["water_ml"] for x in out) / len(out), 1) if out else 0,
+                }
+
+        elif self.path == "/api/ai_chat":
+            with DB_LOCK:
+                data = load_json_db()
+                uid_s = str(d["uid"])
+                dt = d.get("dt") or date.today().isoformat()
+                u = next((x for x in data["users"] if str(x["id"]) == uid_s), None)
+                p = (u.get("profile") if u else None) or {}
+                day_obj = get_user_day(data, uid_s, dt)
+                meals = day_obj.get("meals", [])
+                cal_t = round(sum(m["cal"] for m in meals), 1)
+                tp = round(sum(m["p"] for m in meals), 1)
+                tc = round(sum(m["c"] for m in meals), 1)
+                tf = round(sum(m["f"] for m in meals), 1)
+                w_ml = day_obj.get("water_ml", 0)
+                ctx = (
+                    f"Tarih: {dt}\n"
+                    f"Kilo: {p.get('w', 0)} kg | Boy: {p.get('h', 0)} cm | Hedef: {p.get('gl', 'maintain')}\n"
+                    f"Günlük Kalori Hedefi: {p.get('cal', 2000)} kcal | Alınan: {cal_t} kcal\n"
+                    f"Makrolar: Protein {tp}g, Karb {tc}g, Yağ {tf}g\n"
+                    f"Su: {w_ml} ml / Hedef {round(p.get('w', 70) * 35)} ml\n"
+                    f"Bugün yenilenler: {', '.join(m['name'] for m in meals) or 'Henüz giriş yok'}"
+                )
+            res = call_gemini_ai(d.get("msg", ""), ctx)
+
         self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
         self.end_headers()
         self.wfile.write(json.dumps(res, ensure_ascii=False).encode("utf-8"))
 
 if __name__ == "__main__":
     init_db()
-    port = int(os.environ.get("PORT", 8585))
-    srv = HTTPServer(("0.0.0.0", port), Handler)
-    print(f"DiyetLover calisiyor: http://0.0.0.0:{port}", flush=True)
-    srv.serve_forever()
+    port = int(os.environ.get("PORT", 8000))
+    url = f"http://127.0.0.1:{port}"
+    print(f"DiyetLover çalışıyor: {url}")
+    if "PORT" not in os.environ:
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+    HTTPServer(("0.0.0.0", port), Handler).serve_forever()
