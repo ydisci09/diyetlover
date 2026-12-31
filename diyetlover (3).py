@@ -2223,5 +2223,7 @@ if __name__ == "__main__":
     else:
         print("Gemini AI anahtari bulunamadi -> Yerlesik Akilli Koc Modu aktif.")
         print('Canli Gemini icin PowerShell: $env:GEMINI_API_KEY="SENIN_ANAHTARIN"; python diyet.py')
-  port = int(os.environ.get("PORT", 10000))
-server = HTTPServer(("0.0.0.0", port), Handler)
+port = int(os.environ.get("PORT", 10000))
+port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), Handler)
+    server.serve_forever()
