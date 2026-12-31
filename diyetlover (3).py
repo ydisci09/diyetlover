@@ -1512,15 +1512,21 @@ function showSplash(ms){
 }
 function hideSplash(){ splash.classList.add('out'); }
 
-try {
-  setTimeout(() => {
-    document.getElementById('splash').classList.add('out');
-    document.getElementById('s1').classList.remove('hidden');
-  }, 1500);
-} catch(e) {
-  document.getElementById('splash').style.display = 'none';
-  document.getElementById('s1').classList.remove('hidden');
+function finishSplash() {
+  var sp = document.getElementById('splash');
+  var login = document.getElementById('s1');
+  if (sp) {
+    sp.classList.add('out');
+    setTimeout(function() { sp.style.display = 'none'; }, 500);
+  }
+  if (login) {
+    login.classList.remove('hidden');
+  }
 }
+window.addEventListener('DOMContentLoaded', function() {
+  setTimeout(finishSplash, 2000);
+});
+setTimeout(finishSplash, 2500);
 
 const imgs=[
   'https://images.unsplash.com/photo-1512621776951-a57141f2eefd?auto=format&fit=crop&w=1600&q=80',
